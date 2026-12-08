@@ -1528,3 +1528,46 @@ $h  = "D:\a研究生\项目\rk3588项目\rk3588-edge-ai\esp32_gimbal\host"
 # 控制律自测（不需要硬件）
 & $py "$h\test_loopback.py"        # 35 项
 ```
+
+### 2.14 双路 USB 摄像头连续 YOLO 检测（2026-12-03）
+
+**测试条件**。EVM3588-B 上的两台 HDI USB 摄像头共用 USB 2.0 Hub。程序请求每路 MJPG 640×480 @ 30 FPS，使用 OpenCV 4.5.1 解码，再缩放至 640×640 并转为 RGB。YOLOv8n DFL-Free INT8 的两个 RKNN 实例分别绑定 NPU Core0 和 Core1。两条线程分别执行取帧、预处理、推理与后处理。
+
+| 输入 | NPU 绑定 | 程序读取帧数 | 成功推理帧数 | 实际计时 | 检测 FPS |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `/dev/video81` | Core0 | 139 | 139 | 5.01 s | 27.72 |
+| `/dev/video83` | Core1 | 139 | 139 | 5.01 s | 27.74 |
+
+**计时口径**。每路用 `steady_clock` 独立计时，从该路模型初始化成功、进入循环前开始，到循环退出后结束。检测 FPS 用成功推理帧数除以该路实际用时，包含读帧等待、MJPG 解码、预处理、NPU 推理和 CPU 后处理。零检出的帧只要推理成功也计入。表内的时长和 FPS 采用程序各自的舍入输出。
+
+**结果范围**。数据来自一次约 5 秒的板端短测。读帧数与推理数相等只证明本程序读到的帧都完成了推理。该运行输出终端日志，尚未测浏览器预览、长时间稳定性或拔插恢复。后续添加了首帧 JPEG 叠框，两路分别用人物入镜做目视检查，框均落在人物上。`/dev/video81` 画面倒置。首帧存图验收沿用检测结果，不计入表中的性能口径。
+
+**网页预览验收**。RK3588 使用 `edgevision_dual_preview.py --rotate-81` 启动检测和页面服务。电脑通过 SSH 转发取得 HTTP 200，`/cam/81.jpg` 与 `/cam/83.jpg` 均返回有效 JPEG。间隔 700 ms 两次读取，两路画面各自发生变化。初版预览以 200 ms 为目标发布间隔。Windows 电脑通过同一 SSH 转发并行读取两路端点，每路观察约 5 秒，按 JPEG 内容去重，实收每路分别为 **4.74 和 4.94 张新图/秒**。
+
+**提高预览帧率后的复测**。发布目标调到每路 20 FPS，HTTP 使用持久连接。客户端带上上一张图的标识，画面尚未更新时服务端返回 304。电脑以约 25 ms 的请求节拍并行读取两路，在约 5 秒内每路各实收 98 张不同 JPEG，分别为 **19.50 和 19.49 张新图/秒**。同期板端滚动日志显示两路检测均约 **30 FPS**。接收速度来自 HTTP 客户端，浏览器实际绘制速率未单独计时。
+
+将 `lab/vision/edgevision_dual_preview.py` 放在已编译的 `edgevision_dual_camera` 旁边。板端执行：
+
+~~~bash
+python3 edgevision_dual_preview.py --rotate-81 --fps 20
+~~~
+
+电脑另开终端启动 SSH 转发，然后浏览 `http://127.0.0.1:8091/`。将命令中的 `<board-ip>` 换成板子 IP。
+
+~~~bash
+ssh -NT -L 8091:127.0.0.1:8091 'root@<board-ip>'
+~~~
+
+**板端复现**。将 `lab/vision/edgevision_dual_camera.cpp` 上传到板端 `/root/dual-camera/`，并在该目录中运行：
+
+~~~bash
+cpp=/root/edgevision/deploy/cpp
+g++ -O2 -std=c++17 -Wall -Wextra -pthread -DENABLE_RKNN \
+  edgevision_dual_camera.cpp \
+  "$cpp/src/rknn_engine_dfl_free.cpp" \
+  "$cpp/src/postprocess_dfl_free.cpp" \
+  -I"$cpp/include" -I"$cpp/3rdparty/rknn_api/include" \
+  -L"$cpp/3rdparty/rknn_api/lib" -lrknnrt \
+  $(pkg-config --cflags --libs opencv4) -o edgevision_dual_camera \
+  && ./edgevision_dual_camera --dual-yolo
+~~~
