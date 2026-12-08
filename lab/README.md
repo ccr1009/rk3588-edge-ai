@@ -56,9 +56,27 @@
 
 | 文件 | 是什么 |
 | :--- | :--- |
-| `voice_gateway.cpp` | **语音编排**：ASR 子进程、软唤醒、半双工、TTS 分段播报、fork Agent |
+| `voice_gateway.cpp` | **语音编排**：ASR 子进程、软唤醒、半双工、TTS 分段播报、fork Agent。**无麦克风时自动降级成纯文本模式**（见下） |
 | `tts_daemon.cpp` | **TTS 常驻守护**（纯 CPU 推理，不碰 ALSA/RKNN），首段合成 1 s 靠它 |
 | `voice_start.sh` | 启停脚本（含 `Speaker on`、`fuser -k` 清麦克风） |
+
+> **没有麦克风也能跑 Agent。** 网关启动时检查 `VGW_MIC_DEV`（默认 `hw:0,0`）
+> 对应的 `/dev/snd/pcmC*D*c` 是否存在；不存在就跳过 ASR、不开 ASR 子进程，
+> 直接进纯文本模式：stdin 一行问题 → Agent → stdout 回答，不碰 ALSA。
+>
+> ```bash
+> # 强制文本模式（有麦克风也行）
+> ./voice_gateway --no-asr
+> # 只问一句，不交互（最省事，复现时用这个）
+> ./voice_gateway --ask "现在板子温度多少"
+> # 设备号不对时改环境变量，不要改代码
+> VGW_MIC_DEV=hw:1,0 VGW_SPK_DEV=hw:0,0 ./voice_gateway
+> ```
+>
+> 为什么值得有这条路径：`--ask` 和 `--no-asr` 都在 `asr_start()` **之前**返回，
+> 整条链只需要 `.rkllm` 模型 + `librkllmrt.so`，不需要任何声卡。
+> 而语音链路要 ASR/TTS 模型 + 采集设备 + 扬声器三样齐全 —— 复现门槛差一个量级。
+
 
 ### `vision/` — 视觉底座（**全项目的脊柱**）
 

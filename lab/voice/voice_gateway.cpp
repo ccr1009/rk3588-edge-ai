@@ -60,9 +60,36 @@ static const char* kVadModel = "/root/asr/silero_vad.onnx";
 static const char* kTtsModel = "/root/asr/tts-fanchen";
 static const char* kAgentBin = "/root/rkllm_deploy/rkllm_embodied_agent";
 
-static const char* kMicDev  = "hw:0,0";   // 摄像头麦克风
-static const char* kSpkDev  = "hw:2,0";   // ES8388 耳机口
+// ALSA 设备走环境变量，默认值就是 EVM3588-B 上的原值（换板子/换 USB 声卡时改这里即可）。
+// 为什么必须可配：hw:0,0 / hw:2,0 是本机"摄像头麦克风是 card0、ES8388 是 card2"的
+// 枚举结果，别人的板子上 card 号大概率不同 —— 写死的话有麦克风也会静默不出声，
+// 而且现象和"完全没有麦克风"一模一样，无法区分。
+static const char* env_or(const char* name, const char* def) {
+    const char* v = getenv(name);
+    return (v && *v) ? v : def;
+}
+static const char* kMicDev;   // VGW_MIC_DEV，默认 "hw:0,0"（摄像头麦克风）
+static const char* kSpkDev;   // VGW_SPK_DEV，默认 "hw:2,0"（ES8388 耳机口）
 static const int   kSpkRate = 48000;      // ES8388 不支持 16 kHz，必须 48k
+
+// ---------------------------------------------------------------- 麦克风探测
+// 判断 ALSA 采集设备是否真的存在。只认 "hw:C,D" / "plughw:C,D" 这种形式，
+// 对应 /dev/snd/pcmC<C>D<D>c；其他写法（PCM 别名、dmix 等）没法静态判断，一律放行。
+//
+// 为什么需要：asr_start() 只检查 fork 是否成功，子进程 exec 后因设备不存在立刻
+// 退出（code=255）父进程毫无察觉，主循环每 3 秒重启一次 → 日志无限刷、
+// systemd 显示 active、说话永远没反应。这是"假成功"最典型的一种形态。
+static bool mic_device_exists(const char* dev) {
+    int card = -1, sub = -1;
+    const char* p = dev;
+    if (strncmp(p, "plughw:", 7) == 0) p += 7;
+    else if (strncmp(p, "hw:", 3) == 0) p += 3;
+    else return true;                       // 非 hw 写法，不判断
+    if (sscanf(p, "%d,%d", &card, &sub) != 2 || card < 0 || sub < 0) return true;
+    char path[64];
+    snprintf(path, sizeof(path), "/dev/snd/pcmC%dD%dc", card, sub);
+    return access(path, R_OK) == 0;
+}
 
 // ---------------------------------------------------------------- 运行状态
 static volatile sig_atomic_t g_running = 1;
@@ -574,6 +601,14 @@ static bool parse_asr_line(const std::string& s, std::string& text) {
 
 // ---------------------------------------------------------------- Agent 子进程
 static bool agent_start() {
+    // 先确认二进制在。缺了它 execl 会 _exit(127)，而父进程只能干等 240s 超时，
+    // 报出来的是"Agent 就绪超时"—— 把"文件根本不存在"误报成"启动太慢"，
+    // 排查方向会完全跑偏（复现时最常见的一种）。
+    if (access(kAgentBin, X_OK) != 0) {
+        logf("✗ Agent 二进制不存在或不可执行: %s", kAgentBin);
+        logf("  先编译它: bash lab/build/build_embodied_agent.sh");
+        return false;
+    }
     int in[2], out[2];
     if (pipe(in) != 0) return false;
     if (pipe(out) != 0) { close(in[0]); close(in[1]); return false; }
@@ -759,9 +794,54 @@ static void cleanup() {
     logf("已回收全部子进程");
 }
 
+// ---------------------------------------------------------------- 纯文本模式
+// 没有麦克风（或明确 --no-asr）时的降级路径：从 stdin 读一行问题，问 Agent，
+// 把回答打到 stdout。不碰 ALSA、不开 ASR 子进程、不播报。
+//
+// 为什么保留 Agent 而砍掉语音：核心能力（工具调用 + 硬件状态）完全在 Agent 里，
+// ASR/TTS 只是输入输出的一层皮。剥掉皮之后仍然是一个能跑的端侧 Agent，
+// 而且复现门槛从"要有摄像头麦克风 + ES8388"降到"只要有模型和 runtime"。
+static int text_mode() {
+    logf("════ 纯文本模式（无麦克风）════");
+    logf("输入问题后回车；Ctrl+D 退出。语音输入/播报已禁用。");
+
+    if (!agent_start()) {
+        logf("✗ Agent 未就绪，无可交互内容");
+        return 1;
+    }
+
+    logf("预热模型（首轮 prefill 约 30s）...");
+    time_t tp = time(nullptr);
+    agent_ask("你好");
+    logf("✓ 预热完成，耗时 %lds", (long)(time(nullptr) - tp));
+
+    char line[4096];
+    int seg = 0;
+    while (g_running && fgets(line, sizeof(line), stdin)) {
+        std::string q(line);
+        while (!q.empty() && (q.back() == '\n' || q.back() == '\r')) q.pop_back();
+        if (q.empty()) continue;
+        ++seg;
+        logf("👤 [%d] %s", seg, q.c_str());
+        std::string reply = agent_ask(q);
+        if (reply.empty()) reply = "（Agent 没有返回内容，见 /tmp/vgw_agent.log）";
+        logf("🤖 回答：");
+        fputs(reply.c_str(), stdout);
+        fputc('\n', stdout);
+        fflush(stdout);
+    }
+
+    cleanup();
+    logf("已退出纯文本模式");
+    return 0;
+}
+
 // ---------------------------------------------------------------- 主流程
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+
+    kMicDev = env_or("VGW_MIC_DEV", "hw:0,0");
+    kSpkDev = env_or("VGW_SPK_DEV", "hw:2,0");
 
     struct sigaction sa{};
     sa.sa_handler = on_signal;
@@ -771,11 +851,13 @@ int main(int argc, char** argv) {
 
     bool self_test = false;
     bool no_agent = false;
+    bool no_asr = false;
     std::vector<std::string> asks;
     std::string say_text;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--self-test")) self_test = true;
         if (!strcmp(argv[i], "--no-agent")) no_agent = true;
+        if (!strcmp(argv[i], "--no-asr")) no_asr = true;
         if (!strcmp(argv[i], "--ask") && i + 1 < argc) asks.push_back(argv[++i]);
         if (!strcmp(argv[i], "--say") && i + 1 < argc) say_text = argv[++i];
     }
@@ -816,6 +898,22 @@ int main(int argc, char** argv) {
         if (!play_wav("/tmp/vgw_spk.wav")) { logf("✗ 播放失败"); return 1; }
         logf("✓ 自检通过");
         return 0;
+    }
+
+    // 没有麦克风就别假装在听：直接降级成纯文本，而不是让 ASR 子进程无限重启。
+    if (no_asr) {
+        logf("--no-asr：跳过语音输入，进入纯文本模式");
+        return text_mode();
+    }
+    if (!mic_device_exists(kMicDev)) {
+        logf("! 未找到麦克风采集设备 %s（/dev/snd/ 下无对应 PCM）", kMicDev);
+        logf("! 自动降级为纯文本模式。要指定设备：VGW_MIC_DEV=hw:C,D（先用 arecord -l 查）");
+        if (!isatty(STDIN_FILENO)) {
+            logf("✗ stdin 不是终端，无法交互输入。");
+            logf("  改用: %s --ask \"现在板子温度多少\"", argv[0]);
+            return 1;
+        }
+        return text_mode();
     }
 
     if (!asr_start()) return 1;

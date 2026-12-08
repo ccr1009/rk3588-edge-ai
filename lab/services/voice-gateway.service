@@ -25,6 +25,14 @@ After=edgevision.service
 #   StartLimitBurst=10
 StartLimitIntervalSec=0
 
+# --- 没有麦克风就不要启动 ---
+# 换成没有采集设备的主机时，程序本身会检测到并降级成纯文本模式，
+# 但 systemd 下 StandardInput=null，纯文本模式没有 stdin 可读，只能退出 1
+# -> Restart=on-failure 每 5s 拉起一次，日志无限刷。
+# 用 Condition 在"压根不该启动"这一层挡住：unit 停在 "condition failed"，
+# 状态一眼可见（systemctl status 会写明），而不是反复重启显得在正常工作。
+ConditionPathExistsGlob=/dev/snd/pcmC*D*c
+
 [Service]
 # ES8388 的耳机输出开关开机默认 off：不打开的话 aplay 返回成功、日志显示播放完成，
 # 但耳机一点声音都没有（排查了很久，见 TROUBLESHOOTING 第 37 条）
@@ -47,6 +55,12 @@ WorkingDirectory=/root
 
 Environment=HOME=/root
 Environment=LANG=C.UTF-8
+
+# ALSA 设备号可配，默认即本机原值。换板子 / 换 USB 声卡时改这两行，
+# 不要改代码：hw:0,0 是本机"摄像头麦克风是 card0"的枚举结果，别人板上几乎不同。
+# 查法：arecord -l（采集）、aplay -l（播放）
+Environment=VGW_MIC_DEV=hw:0,0
+Environment=VGW_SPK_DEV=hw:2,0
 
 # --- 启动前清理残留 ---
 # 上次没死干净的 ASR 会继续霸占 /dev/snd/pcmC0D0c，新实例只会 exit 255 然后无限重启。
