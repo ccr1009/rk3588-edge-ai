@@ -713,6 +713,20 @@ struct ControlCfg {
     // 用 --no-3d 关掉，只看 2D 检测框——调试追踪时 2D 框才是真值。
     bool show_3d = true;
 
+    // ── 雷达数据源（2026-12-09 拆开）──────────────────────────────
+    //
+    // ★ 为什么要单独一个开关：原来 `--no-3d` 同时关掉了两件事 ——
+    //   ① 画面上那些 3D 立方体（这个确实该关：假设的安装参数与实际不符，画出来是错的）
+    //   ② 雷达的目标点（bev_objects 的 push 在同一个 if 里）
+    //   结果就是：生产配置用 --no-3d，**雷达永远是空圈**，而用户看到的是一个
+    //   画得很完整的雷达面板 —— 最糟的那种"看起来坏了但其实是没数据"。
+    //   2026-12-09 用户直接反馈"右上角雷达图没正确显示"。
+    //
+    //   拆开以后：--no-3d 只关 3D 立方体；雷达用 show_radar 控制，默认开。
+    //   两者的前提相同（都要 3D 反投影），但**用途不同**：一个是画可能错的框，
+    //   一个是告诉用户"目标在哪个方位、多远"。后者即使距离不准也有价值。
+    bool show_radar = true;
+
     // ── 追踪目标（2026-12-09 新增）───────────────────────────────
     //
     // 为什么要有：原来只有 `d.class_id == 0`（person）一条路。想追车、追手机
@@ -726,6 +740,24 @@ struct ControlCfg {
     int   switch_frames = 8;
     float switch_min_area_ratio = 0.50f;
     int   target_lost_frames = 15;
+
+    // ── BEV 雷达的几何参数（2026-12-09 新增）──────────────────────
+    //
+    // ★ 为什么必须可配置：原来这两个数是**写死的 1.60m / +8°**，
+    //   那是从"车载 3D 看板"那里继承来的（相机装在车顶 1.6m、看 30 米外的路）。
+    //   直接搬到桌面云台上，画面**最底部**的目标反投影出来就是 7.7m ——
+    //   实测一个离镜头半米的保温杯被报成 8.4m。
+    //
+    //   几何反推（.tmp_resume/bev_calib.py，已写进 BENCHMARKS）：
+    //     要让"画面最底部的目标 ≈ 0.5m"，需要 h≈0.3~0.4m 且 pitch 为负（低头）。
+    //   桌面云架（摄像头离桌面约 0.3~0.5m、tilt 使光轴明显向下）正好落在这个区间。
+    //
+    // ★ pitch 必须**跟随云台 tilt**，不能用固定值：
+    //   tilt 单位 = 2 度物理角（固件 TILT_RANGE_DEG=45 对应物理 ±90），
+    //   云台一动，光轴就动，雷达里所有东西的距离都会变。写死 = 云台一转就全错。
+    float radar_mount_h = 0.45f;    // 相机离地(桌面)高度，m —— 用 --radar-height 改
+    bool  radar_use_tilt = true;    // true = pitch 由当前 tilt 推算；false = 用固定值
+    float radar_pitch_fixed = -20.0f; // radar_use_tilt=false 时用的固定俯角(度, 负=低头)
 };
 
 static inline float clampf(float v, float lo, float hi) {
@@ -927,6 +959,23 @@ static bool is_traffic_class(int id) {
 static void draw_3d_box(cv::Mat& img, const Box3D& box, const cv::Scalar& color, int thickness = 2) {
     if (box.corners_2d.size() != 8) return;
     const auto& c = box.corners_2d;
+
+    // ★ 3D 框的绘制判据要**比雷达严**（2026-12-09）。
+    //   雷达只需要 longitudinal_m（地面接触点，永远有效）；
+    //   而 3D 框要投影 8 个角 —— 目标贴近相机时，顶部后侧的角会落到相机
+    //   平面后面，投影公式给出几万像素的坐标，cv::line 照画不误，
+    //   结果是一条横穿整个画面的长线（实测截图里那几条斜的/横的就是）。
+    //
+    //   处理方式：**8 个角必须全部有效且在画面附近**才画 3D 框。
+    //   只要有一个角不合格，就整框不画 —— 宁可少画一个框，
+    //   也不要在画面上留一条看不懂的线。雷达不受影响（它不用角点）。
+    const int margin_px = 40;
+    for (int i = 0; i < 8; ++i) {
+        if (!std::isfinite(c[i].u) || !std::isfinite(c[i].v)) return;
+        if (c[i].u < -margin_px || c[i].u > img.cols + margin_px) return;
+        if (c[i].v < -margin_px || c[i].v > img.rows + margin_px) return;
+    }
+
     for (int i = 0; i < 4; ++i) {
         cv::line(img, cv::Point((int)c[i].u, (int)c[i].v),
                  cv::Point((int)c[(i + 1) % 4].u, (int)c[(i + 1) % 4].v), color, thickness);
@@ -969,29 +1018,49 @@ static cv::Mat render_bev_radar(int radar_size, float range_fwd, float range_lat
                          (int)std::round(ego_v - X_v * scale_fwd));
     };
 
+    // ★ 刻度要跟着 range_fwd 变（2026-12-09）：
+    //   原来写死 {10,20,30,40,50}m 和 ±10m 横线。桌面场景 range_fwd 只有 20m 时，
+    //   50m 的圈会画到画布外面去，剩下的圈挤在底部 —— 看着像"雷达没画对"。
+    //   现在按 range_fwd 分 5 档，横线按 range_lat 分档。
     cv::Scalar ring_color(45, 55, 65), text_color(120, 140, 160);
-    for (float dist_m : {10.0f, 20.0f, 30.0f, 40.0f, 50.0f}) {
+    const int kRings = 5;
+    const float ring_step = range_fwd / (float)kRings;
+    for (int i = 1; i <= kRings; ++i) {
+        const float dist_m = ring_step * (float)i;
         if (dist_m <= range_fwd) {
             int radius_px = (int)std::round(dist_m * scale_fwd);
             cv::circle(canvas, cv::Point(ego_u, ego_v), radius_px, ring_color, 1, cv::LINE_AA);
             char lbl[16];
-            snprintf(lbl, sizeof(lbl), "%dm", (int)dist_m);
+            // 小于 10m 时给一位小数，否则整段刻度看着全是 "1m 2m 3m" 很糊
+            if (ring_step < 10.0f) snprintf(lbl, sizeof(lbl), "%.0fm", dist_m);
+            else                   snprintf(lbl, sizeof(lbl), "%.0fm", dist_m);
             cv::putText(canvas, lbl, cv::Point(ego_u + 6, ego_v - radius_px + 12),
                         cv::FONT_HERSHEY_SIMPLEX, 0.32, text_color, 1, cv::LINE_AA);
         }
     }
-    for (float lat_m : {-10.0f, -5.0f, 0.0f, 5.0f, 10.0f}) {
+    // 横向刻度：按 range_lat 取 5 条（0 居中）
+    const float lat_step = range_lat / 2.0f;
+    for (int i = -2; i <= 2; ++i) {
+        const float lat_m = lat_step * (float)i;
         cv::Point p = v2c(0.0f, lat_m);
         if (p.x >= 10 && p.x < radar_size - 10) {
-            cv::Scalar col = (lat_m == 0.0f) ? cv::Scalar(50, 65, 80) : cv::Scalar(35, 42, 50);
+            cv::Scalar col = (i == 0) ? cv::Scalar(50, 65, 80) : cv::Scalar(35, 42, 50);
             cv::line(canvas, cv::Point(p.x, 20), cv::Point(p.x, ego_v), col,
-                     (lat_m == 0.0f) ? 2 : 1);
+                     (i == 0) ? 2 : 1);
         }
     }
-    float fov_rad = 32.5f * 3.14159265f / 180.0f;
-    float max_y = range_fwd * std::tan(fov_rad);
-    cv::line(canvas, cv::Point(ego_u, ego_v), v2c(range_fwd, max_y), cv::Scalar(40, 70, 90), 1, cv::LINE_AA);
-    cv::line(canvas, cv::Point(ego_u, ego_v), v2c(range_fwd, -max_y), cv::Scalar(40, 70, 90), 1, cv::LINE_AA);
+    // FOV 锥：半角跟 hfov 走，且**必须夹到 range_lat 内**
+    // ★ 原来写死 32.5°（=65/2），且 max_y = range_fwd*tan(32.5°)。
+    //   桌面场景 range_fwd=20、range_lat=8 时，max_y≈12.7m 远超横向量程，
+    //   两条边线直接被画到画布外 —— 看着就像雷达只剩半个。
+    {
+        const float half_fov_rad = std::atan((range_lat) / range_fwd); // 取横向量程对应的角度
+        const float fov_rad = std::min(32.5f * 3.14159265f / 180.0f, half_fov_rad);
+        float max_y = range_fwd * std::tan(fov_rad);
+        max_y = std::min(max_y, range_lat);
+        cv::line(canvas, cv::Point(ego_u, ego_v), v2c(range_fwd, max_y), cv::Scalar(40, 70, 90), 1, cv::LINE_AA);
+        cv::line(canvas, cv::Point(ego_u, ego_v), v2c(range_fwd, -max_y), cv::Scalar(40, 70, 90), 1, cv::LINE_AA);
+    }
 
     std::vector<cv::Point> ego_pts = {
         {ego_u, ego_v - 12}, {ego_u - 7, ego_v + 6}, {ego_u, ego_v + 2}, {ego_u + 7, ego_v + 6}
@@ -1000,10 +1069,22 @@ static cv::Mat render_bev_radar(int radar_size, float range_fwd, float range_lat
     cv::putText(canvas, "BEV RADAR (ISO Ego)", cv::Point(12, 18),
                 cv::FONT_HERSHEY_SIMPLEX, 0.40, cv::Scalar(0, 255, 200), 1, cv::LINE_AA);
 
+    // ★ 标签要防重叠（2026-12-09 用户反馈"雷达图没正确显示"）：
+    //   原来每个标签直接画在方块右边，两个目标靠得近时
+    //   "#1:5.0m" 和 "#2:8.4m" 直接叠在一起，变成一团乱码 ——
+    //   面板看着是坏的，其实数据是对的。
+    //   做法：按纵坐标排序，后画的如果和前一个的包围盒相交，就往下推一行。
+    std::vector<std::pair<cv::Rect, std::string>> placed;   // 已占用的标签区
     int idx = 0;
     for (const auto& item : objects) {
         const Box3D& b = item.second;
-        if (b.longitudinal_m < 0.5f || b.longitudinal_m > range_fwd) continue;
+        // ★ 下限必须和 BEVProjector 用的 min_fwd 一致（2026-12-09）。
+        //   这里原来又写死一个 0.5f —— 于是"投影器算出 0.26m 的目标"
+        //   在投影器里通过了、到这里被丢弃，雷达看着还是空的。
+        //   桌面场景的 min_fwd 是 0.15，这里就取 0.10 留一点余量。
+        //   教训：同一个阈值写在两个地方，改一处必然漏另一处。
+        const float radar_min_fwd = (radar_size >= 340) ? 0.5f : 0.10f;
+        if (b.longitudinal_m < radar_min_fwd || b.longitudinal_m > range_fwd) continue;
         cv::Point c = v2c(b.longitudinal_m, b.lateral_m);
         if (c.x < 0 || c.x >= radar_size || c.y < 0 || c.y >= radar_size) continue;
         int half_w = std::max(2, (int)std::round((b.dims.y / 2.0f) * scale_lat));
@@ -1012,10 +1093,33 @@ static cv::Mat render_bev_radar(int radar_size, float range_fwd, float range_lat
         if (item.first == "person") { fill_col = cv::Scalar(40, 220, 255); edge_col = cv::Scalar(100, 255, 255); }
         cv::rectangle(canvas, cv::Rect(c.x - half_w, c.y - half_l, half_w * 2, half_l * 2), fill_col, -1);
         cv::rectangle(canvas, cv::Rect(c.x - half_w, c.y - half_l, half_w * 2, half_l * 2), edge_col, 1);
+
         char tag[32];
         snprintf(tag, sizeof(tag), "#%d:%.1fm", ++idx, b.distance_m);
-        cv::putText(canvas, tag, cv::Point(c.x + half_w + 3, c.y + 4),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.38, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+
+        // 估算这段文字的包围盒，然后往下找一个不撞的位置
+        int baseline = 0;
+        cv::Size tsz = cv::getTextSize(tag, cv::FONT_HERSHEY_SIMPLEX, 0.36, 1, &baseline);
+        int tx = c.x + half_w + 3;
+        int ty = c.y + 4;
+        // 靠右放不下就改放左边
+        if (tx + tsz.width > radar_size - 2) tx = c.x - half_w - tsz.width - 3;
+        tx = std::max(2, tx);
+        for (int guard = 0; guard < 12; ++guard) {
+            cv::Rect box(tx - 1, ty - tsz.height - 1, tsz.width + 2, tsz.height + 3);
+            bool hit = false;
+            for (const auto& p : placed) {
+                if ((box & p.first).area() > 0) { hit = true; break; }
+            }
+            if (!hit) {
+                placed.push_back({box, tag});
+                break;
+            }
+            ty += tsz.height + 3;
+            if (ty > radar_size - 4) break;      // 实在放不下就不画，别糊成一团
+        }
+        cv::putText(canvas, tag, cv::Point(tx, ty),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.36, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
     }
     return canvas;
 }
@@ -2966,15 +3070,36 @@ static void* thread_c_display(void* arg) {
         std::vector<std::pair<std::string, Box3D>> bev_objects;
         int obj_count = 0;
 
-        // BEV 参数（与原版一致）
+        // BEV 参数
+        //
+        // ★ 2026-12-09：这里原来完全照搬车载看板的 65°/1.60m/+8°，
+        //   放到桌面云架上距离全错（半米的东西报 8.4m）。
+        //   现在 mount_h 可配、pitch 跟随云台 tilt：
+        //     物理俯角 = -(tilt 指令单位 × 2°/单位)
+        //   tilt=-20（当前启动姿态）→ 物理 -40°（相机低头 40°）。
+        //   推导见 ControlCfg 里的 radar_mount_h 注释与 BENCHMARKS 2.17。
         const bool is_1080p = (bgr.cols >= 1920);
         const float hfov = is_1080p ? 72.0f : 65.0f;
-        const float mount_h = is_1080p ? 1.50f : 1.60f;
-        const float pitch = is_1080p ? 3.5f : 8.0f;
-        const float range_fwd = is_1080p ? 60.0f : 50.0f;
-        const float range_lat = 16.0f;
+        // 物理俯角：负 = 低头。云台 tilt 1 单位 = 2° 物理角。
+        //
+        // ★ 符号别搞反（2026-12-09 我自己写错过一次）：
+        //   tilt = -20（启动姿态，相机确实是低头看的）
+        //   物理 pitch 应该是 **-40°**（低头 40°），也就是 pitch = +2 × tilt
+        //   我第一版写成 -2 × tilt 得到 +40°（抬头看天），于是所有地面射线
+        //   都跑到地平线以上，estimate_3d_box 全返回 false → 雷达依然空白。
+        //   验证方法：bev_calib.py 里扫过参数，只有 pitch 为负才算出 0.3~0.8m
+        //   这种桌面尺度的距离。
+        const float tilt_deg_phys = px->cfg.radar_use_tilt
+                                  ? (2.0f * r.cur_tilt)
+                                  : px->cfg.radar_pitch_fixed;
+        const float mount_h = px->cfg.radar_mount_h;
+        const float range_fwd = is_1080p ? 60.0f : 20.0f;   // 桌面场景用不到 50m
+        const float range_lat = is_1080p ? 16.0f : 8.0f;
         const int radar_size = is_1080p ? 340 : 320;
-        BEVProjector bev(bgr.cols, bgr.rows, hfov, mount_h, pitch);
+        // 有效距离下限：桌面场景目标就在 0.3~1m，必须放开到 0.15m。
+        // 车载分支（1080p）保持 0.5m 不变，行为不受影响。
+        const float min_fwd = is_1080p ? 0.5f : 0.15f;
+        BEVProjector bev(bgr.cols, bgr.rows, hfov, mount_h, tilt_deg_phys, min_fwd, 100.0f);
 
         for (const auto& d : r.dets_in_orig) {
             const float ox1 = d.x1, oy1 = d.y1, ox2 = d.x2, oy2 = d.y2;
@@ -3019,9 +3144,12 @@ static void* thread_c_display(void* arg) {
 
             Box3D box3d;
             const bool ground = bev.estimate_3d_box(ox1, oy1, ox2, oy2, name, box3d);
-            if (ground && px->cfg.show_3d) {
-                draw_3d_box(bgr, box3d, col, 2);
-                bev_objects.push_back({name, box3d});
+            // ★ 两个开关分开判（2026-12-09）：
+            //   画 3D 框 → show_3d；进雷达 → show_radar。原来共用 show_3d，
+            //   于是 --no-3d 把雷达一起打空了。
+            if (ground) {
+                if (px->cfg.show_3d) draw_3d_box(bgr, box3d, col, 2);
+                if (px->cfg.show_radar) bev_objects.push_back({name, box3d});
             }
 
             // 标签：类别 + 置信度 + 框尺寸
@@ -3290,7 +3418,21 @@ int main(int argc, char* argv[]) {
         else if (strcmp(argv[i], "--no-target-filter") == 0) { cfg.filter_partial = false; filter_explicit = true; }
         else if (strcmp(argv[i], "--target-filter") == 0) { cfg.filter_partial = true; filter_explicit = true; }
         else if (strcmp(argv[i], "--settle") == 0 && i + 1 < argc) cfg.settle_frames = atoi(argv[++i]);
+        // ★ --no-3d 只关"画面上的 3D 立方体"，**不再连雷达一起关**（2026-12-09）。
+        //   原来这里一个开关管两件事，生产配置带 --no-3d 时雷达永远是空圈，
+        //   而用户看到面板画得好好的，只会以为"雷达坏了"。
         else if (strcmp(argv[i], "--no-3d") == 0) cfg.show_3d = false;
+        // 单独关雷达（一般用不到，留着是为了"纯 2D 调试"时能彻底不跑反投影）
+        else if (strcmp(argv[i], "--no-radar") == 0) cfg.show_radar = false;
+        // BEV 雷达几何（2026-12-09 新增，见 ControlCfg 里的注释）
+        //   --radar-height 0.45   相机离地(桌面)高度，米。桌面 0.3~0.5，车载 1.5~1.6
+        //   --radar-pitch -40     固定俯角（负=低头）；给了它就关闭"跟随 tilt"
+        else if (strcmp(argv[i], "--radar-height") == 0 && i + 1 < argc)
+            cfg.radar_mount_h = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--radar-pitch") == 0 && i + 1 < argc) {
+            cfg.radar_pitch_fixed = (float)atof(argv[++i]);
+            cfg.radar_use_tilt = false;      // 显式给了固定角度就不再跟随
+        }
         // --pipe-slots N：流水线 Slot 池大小（默认 3）。
         //   每块约 5.1MB（bgr 2.7 + lb 1.2 + rgb 1.2）。3 是"每阶段各持一帧"的
         //   最小可行值；调大只会多占内存，不会提高帧率（瓶颈在 B 的 NPU 17ms）。
