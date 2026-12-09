@@ -195,7 +195,7 @@ if [ "$FAILED" -eq 0 ]; then
     echo "=================================================================="
     echo ""
     echo "注意：本脚本只覆盖「不依赖硬件」的检查。"
-    echo "      板端回归（Agent 12 用例 / regress 27 条）仍需："
+    echo "      板端回归（Agent 12 用例 / regress 29 条）仍需："
     echo "        ./scripts/run_board_tests.sh"
     exit 0
 else

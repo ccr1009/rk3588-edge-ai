@@ -18,6 +18,11 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include "rkllm.h"
+// 云台意图路由（关键词表 / 类别提取）—— 纯函数，单独抽出是为了让
+// test_class_route.cpp 能直接测**真实实现**，而不是在测试里再抄一份。
+// 这张表在 2026-12-09 一天内错了三次（漏"停止"、漏裸"追"、"车"吃掉"卡车"），
+// 每次都要起模型跑 10 秒才验出来，抽出来以后 0.1 秒扫完全表。
+#include "gimbal_intent.hpp"
 
 // -------------------------------------------------------------
 // 全局状态与输出缓冲
@@ -1916,13 +1921,17 @@ bool try_fast_path(const std::string& q, std::string& out) {
     //   用户说「别追了」—— 这里一个名词都没有，于是**根本没进云台分支**，
     //   掉到 LLM 路径，模型拿上文（刚聊过灯）编了段 LED 的汇报。
     //   而且回归判据只查"含期望词 停/冻结"，LLM 那段话里碰巧有"停止"二字 → **假通过**。
-    //   教训：① 意图路由要认**动作**，不能只认名词（"别追了/停止/关掉"本身就是指令）；
-    //         ② 回归的期望词必须配禁止词，否则"答非所问"会被算成通过。
-    const bool gimbal_topic =
-        has_any(q, {"舵机", "云台", "伺服", "gimbal"}) ||
-        // 无主语的动作也归到云台（本项目里"追"只有云台会追）
-        has_any(q, {"别追", "不要追", "停止追", "停下追", "追踪", "追人", "追车",
-                    "追那个", "跟着它", "跟住"});
+    //
+    // ★ 第二次踩同一个坑（2026-12-09 晚）：「追杯子」
+    //   当时我补的是 {"追人","追车","追那个"} 这种**带宾语的组合词**，
+    //   偏偏漏了**光秃秃一个"追"字**。用户说"追杯子"→ 一个都不匹配 →
+    //   又掉进 LLM → 模型先调 get_led_status，汇报变成了灯的状态。
+    //   这是同一个病的第三次：**关键词表按"我以为的说法"写，不是按用户说法写**。
+    //
+    //   这次的修法不是再补几个词，而是：
+    //     ① 把裸"追"加进来（本项目里"追"只有云台会追，不存在歧义）；
+    //     ② 用 --gimbal-selftest 之类的用例把常见说法穷举跑一遍（见 regress.py）。
+    const bool gimbal_topic = gimbal_intent::is_gimbal_topic(q);
     if (gimbal_topic) {
         const std::string probe = gimbal_probe();
 
@@ -1935,9 +1944,7 @@ bool try_fast_path(const std::string& q, std::string& out) {
         // 判据用疑问标记而不是语气词：含"什么/什么/哪/几/吗/呢/是不是/什么类别"
         //   且不含明确的祈使语气（追吧/追人/追车）→ 当状态询问。
         // 宁可多答一次状态（安全、可读），也不能把问句执行成动作。
-        const bool is_question =
-            has_any(q, {"什么", "哪个", "哪一个", "哪类", "哪儿", "哪里", "吗",
-                        "呢", "几", "是不是", "有没有", "在追", "追的"});
+        const bool is_question = gimbal_intent::is_question(q);
 
         // 控制动作（"追那辆车""回中""停住"）走确定性分支，**不走 LLM**。
         //
@@ -1955,11 +1962,9 @@ bool try_fast_path(const std::string& q, std::string& out) {
         //   答了句"云台在跑…画面里没有可追的人目标" —— 用户让它停，它汇报了现状。
         //   教训：这类关键词表要按**用户的真实说法**补，不是按自己写代码时的用词。
         //   已补：停止/停/关掉/关/别追/不要追/暂停/歇着。
-        const bool wants_action = !is_question && has_any(q, {"追", "跟着", "锁定"});
-        const bool wants_home   = !is_question && has_any(q, {"回中", "归位", "回正", "复位"});
-        const bool wants_hold   = !is_question &&
-            has_any(q, {"停住", "停下", "停止", "暂停", "冻结", "别动", "别追",
-                        "不要追", "关掉", "关闭", "关了", "停止追踪", "停下追踪"});
+        const bool wants_action = gimbal_intent::wants_action(q);
+        const bool wants_home   = gimbal_intent::wants_home(q);
+        const bool wants_hold   = gimbal_intent::wants_hold(q);
 
         // ★ 顺序：hold 要排在 action 前面判（2026-12-09）。
         //   "别追了""停止追踪"里同时含"追"字 → wants_action 也是 true。
@@ -1991,30 +1996,23 @@ bool try_fast_path(const std::string& q, std::string& out) {
             // ★ 为什么宁可反问也不默认 person：
             //   实测"用云台追那个"这种句子，模型会自信地补成 person 并汇报成功。
             //   用户说的是"那个"，指谁只有用户知道。猜错 = 云台去追了别人。
-            std::string cls;
-            if (has_any(q, {"人", "行人", "人员"}))                   cls = "person";
-            else if (has_any(q, {"车", "汽车", "轿车"}))              cls = "car";
-            else if (has_any(q, {"卡车", "货车"}))                    cls = "truck";
-            else if (has_any(q, {"公交", "大巴"}))                    cls = "bus";
-            else if (has_any(q, {"摩托"}))                            cls = "motorcycle";
-            else if (has_any(q, {"自行车", "单车"}))                  cls = "bicycle";
-            else if (has_any(q, {"手机"}))                            cls = "cell phone";
-            else if (has_any(q, {"杯子", "水杯"}))                    cls = "cup";
-            else if (has_any(q, {"瓶子", "水瓶"}))                    cls = "bottle";
-            else if (has_any(q, {"椅子", "凳子"}))                    cls = "chair";
-            else if (has_any(q, {"狗"}))                              cls = "dog";
-            else if (has_any(q, {"猫"}))                              cls = "cat";
-            else if (has_any(q, {"person", "car", "bus", "truck", "bicycle",
-                                 "motorcycle", "cup", "bottle", "chair"})) {
-                cls = has_any(q, {"person"})     ? "person"
-                    : has_any(q, {"truck"})      ? "truck"
-                    : has_any(q, {"bus"})        ? "bus"
-                    : has_any(q, {"bicycle"})    ? "bicycle"
-                    : has_any(q, {"motorcycle"}) ? "motorcycle"
-                    : has_any(q, {"bottle"})     ? "bottle"
-                    : has_any(q, {"chair"})      ? "chair"
-                    : has_any(q, {"cup"})        ? "cup" : "car";
-            }
+            //
+            // ★★ 顺序必须是"长词在前、宽泛词在后"（2026-12-09 修）。
+            //   原来第 2 条是 {"车","汽车","轿车"} → car，而 has_any 是**子串匹配**：
+            //     「追卡车」   含"车" → 先命中 car    ✗ 应为 truck
+            //     「追公交车」 含"车" → 先命中 car    ✗ 应为 bus
+            //     「追自行车」 含"车" → 先命中 car    ✗ 应为 bicycle
+            //     「追摩托车」 含"车" → 先命中 car    ✗ 应为 motorcycle
+            //   四个类全被一个"车"字吃掉。这类 bug 不会报错，只会"追错东西"，
+            //   而用户看到的只是"云台去追了别的"，很难怀疑到路由表上。
+            //
+            //   修法：**具体词（卡车/公交/自行车/摩托）一律排在宽泛词（车）之前**。
+            //   这条规则对任何 if-else 关键词链都成立：越具体的越靠前。
+            //
+            //   现在这段逻辑已经搬进 gimbal_intent::extract_class（单一实现），
+            //   测试 test_class_route.cpp 直接 include 同一份头文件 —— 不会漂移。
+            // 原来这里有一份 40 行的 if-else，测试要再抄一遍 —— 两份必然漂移。
+            std::string cls = gimbal_intent::extract_class(q);
 
             // ★ 能力边界必须在 `if (cls.empty())` **之前**判（2026-12-09 修）。
             //
@@ -2052,15 +2050,10 @@ bool try_fast_path(const std::string& q, std::string& out) {
 
             // 写后回读：用**设备自己的值**确认，不按"我发过命令"报成功。
             const std::string after = gimbal_ctl_query("GET STATUS");
-            std::string name = cls;
-            if (cls == "person")     name = "人";
-            else if (cls == "car")   name = "车";
-            else if (cls == "truck") name = "卡车";
-            else if (cls == "bus")   name = "公交";
-            else if (cls == "bottle") name = "瓶子";
-            else if (cls == "cup")   name = "杯子";
-            else if (cls == "chair") name = "椅子";
-            else if (cls == "cell phone") name = "手机";
+            // 中文名走 gimbal_intent::class_zh 单一实现 —— 原来这里还有一份
+            // 8 条 if-else，漏了 bicycle/motorcycle，于是回答里出现
+            // "好，云台现在追bicycle" 这种中英混说（2026-12-09 实测）。
+            const std::string name = gimbal_intent::class_zh(cls);
 
             const std::string rb_cls = extract_json_field(after, "target_class_name");
             const std::string hvt    = extract_json_field(after, "has_target");
@@ -2080,22 +2073,11 @@ bool try_fast_path(const std::string& q, std::string& out) {
 
         // COCO 类名 → 中文。回答里"正在追 person"这种中英混说，TTS 念出来很怪。
         // 只覆盖演示/日常会说的十来个；其余原样输出（总比译错强）。
+        // 中文类别名已经收敛到 gimbal_intent::class_zh（单一实现）。
+        // 这里保留一个薄封装只为少改调用点。
         auto cls_zh = [](const std::string& c) -> std::string {
-            if (c == "person")     return "人";
-            if (c == "car")        return "车";
-            if (c == "truck")      return "卡车";
-            if (c == "bus")        return "公交";
-            if (c == "motorcycle") return "摩托车";
-            if (c == "bicycle")    return "自行车";
-            if (c == "cell phone") return "手机";
-            if (c == "cup")        return "杯子";
-            if (c == "bottle")     return "瓶子";
-            if (c == "chair")      return "椅子";
-            if (c == "dog")        return "狗";
-            if (c == "cat")        return "猫";
-            return c;
+            return gimbal_intent::class_zh(c);
         };
-
         // 问"接入了吗/接上了吗/在不在"—— 用户问的是**硬件在不在**，不是视角姿态。
         // 2026-12-08 那句"舵机云台还没接入"就是问这个。答的时候必须先答
         // "接没接"（是/否），再补一句现在在干什么，顺序反了等于没回答。
