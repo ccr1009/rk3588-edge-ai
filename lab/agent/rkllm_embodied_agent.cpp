@@ -1965,24 +1965,83 @@ bool try_fast_path(const std::string& q, std::string& out) {
         const bool wants_action = gimbal_intent::wants_action(q);
         const bool wants_home   = gimbal_intent::wants_home(q);
         const bool wants_hold   = gimbal_intent::wants_hold(q);
+        // ★ 状态切换（"启动/开始/继续/恢复"）单独一组，2026-12-09 晚新增。
+        //   踩的坑：用户说「启动舵机」，表里只有 action/hold/home 三组全不匹配
+        //   → 掉进"状态汇报"分支 → 答了句"云台正在锁定人"。
+        //   用户说"启动"得到了"现状"，答非所问。
+        //
+        //   为什么不能塞进 wants_action：
+        //     「追人」= 指认目标 + 进入追踪（类别是**必需**信息）
+        //     「启动」= 只切状态（类别可以**沿用设备当前值**）
+        //   混在一起就会让「启动舵机追踪」走"追某类"分支 → 找不到类名
+        //   → 反问"要转向谁"。这两件事的槽位要求不同，必须分开判。
+        const bool wants_start  = gimbal_intent::wants_start(q);
+
+        // 设备真值（用于"幂等汇报"和"沿用当前类别"）
+        const bool dev_alive = probe.find("\"status\": \"alive\"") != std::string::npos;
+        const std::string dev_mode  = extract_json_field(probe, "mode");
+        // ★ 字段名必须和 gimbal_probe() 输出的**完全一致**（2026-12-09 晚踩到）。
+        //   probe 里拼的是 `"target_class": "person"`（见 gimbal_probe 第 1389 行），
+        //   我一开始写成 "target_class_name"（那是**9101 原始 JSON** 的字段名），
+        //   于是 extract_json_field 找不到 → 返回空串 →
+        //   回答里出现「好，云台开始追踪了，追（你没说换目标…）」这种类别缺字。
+        //   教训：同一个概念在两个协议里有**两个不同的字段名**，
+        //         跨协议取值时必须对着那一侧的输出拼写抄，不能凭印象。
+        const std::string dev_class = extract_json_field(probe, "target_class");
+        const std::string dev_class_zh = gimbal_intent::class_zh(dev_class);
 
         // ★ 顺序：hold 要排在 action 前面判（2026-12-09）。
         //   "别追了""停止追踪"里同时含"追"字 → wants_action 也是 true。
         //   如果先判 action，就会走"追某类"分支 → 找不到类名 → 反问"要转向谁"，
         //   用户说"别追了"却得到"追谁？"。**先判否定式**是唯一正确的顺序。
-        if (wants_hold && probe.find("\"status\": \"alive\"") != std::string::npos) {
+        if (wants_hold && dev_alive) {
             const std::string r = gimbal_ctl_query("SET MODE hold");
             const std::string pan = extract_json_field(probe, "pan");
             const std::string tilt = extract_json_field(probe, "tilt");
             out = (r.rfind("OK", 0) == 0)
                 ? ("云台停在当前位置了（pan " + pan + " 度、tilt " + tilt + " 度）。"
-                   "要恢复说\"追人\"或\"追车\"。")
+                   "要恢复说\"启动舵机\"或\"追人\"。")
                 : ("停住失败：" + r);
             return true;
         }
 
-        if ((wants_action || wants_home) &&
-            probe.find("\"status\": \"alive\"") != std::string::npos) {
+        // ★ 纯状态切换：「启动舵机」「开始跟踪」「继续追」—— **类别不是必需信息**
+        //
+        //   三种情况分开说，都不能反问：
+        //     ① 已经在 track → 幂等，如实说"本来就在追X，模式运行中"（不假报动作）
+        //     ② 在 hold/home → 切 track，沿用设备记着的类别，并**自述沿用了谁**
+        //     ③ 设备类别为空 → 用 person 兜底，并自述"用了默认"
+        //
+        //   为什么不能反问：`SET MODE track` 根本不需要 class，
+        //   设备自己记着 target_cls。用户说"启动"是个状态切换，
+        //   不是指认目标。反问等于假装自己不知道一件它其实知道的事。
+        if (wants_start && !wants_action && !wants_home && dev_alive) {
+            if (dev_mode == "track") {
+                out = "云台本来就在追踪模式，正在追" + dev_class_zh + "。";
+                if (extract_json_field(probe, "has_target") != "true")
+                    out += "画面里暂时没有" + dev_class_zh + "，它在等目标进来。";
+                else if (extract_json_field(probe, "locked") == "true")
+                    out += "已经锁定目标了。";
+            } else {
+                const std::string mr = gimbal_ctl_query("SET MODE track");
+                if (mr.rfind("OK", 0) != 0) {
+                    out = "切不到追踪模式：" + mr;
+                    return true;
+                }
+                const std::string after = gimbal_ctl_query("GET STATUS");
+                if (extract_json_field(after, "mode") != "track") {
+                    out = "命令发出去了，但回读到的模式是 " +
+                          extract_json_field(after, "mode") + "，没切成功。";
+                    return true;
+                }
+                out = "好，云台开始追踪了，追" + dev_class_zh +
+                      "（你没说换目标，我沿用了当前的类别）。"
+                      "要换就说\"追车\"或\"追杯子\"。";
+            }
+            return true;
+        }
+
+        if ((wants_action || wants_home) && dev_alive) {
 
             if (wants_home) {
                 const std::string r = gimbal_ctl_query("SET MODE home");
@@ -2024,23 +2083,51 @@ bool try_fast_path(const std::string& q, std::string& out) {
             // 为什么这条说明值得写：含糊的拒绝等于撒谎。用户听到"要把云台转向谁"，
             // 会以为是自己没说清楚，然后反复换说法试，最后以为功能坏了。
             // 正确做法：先明确"不支持这个描述"，再给出最接近的可行项。
-            if (has_any(q, {"外卖员", "快递", "保安", "工人", "司机",
-                            "穿红", "穿蓝", "戴帽", "背书包", "那个男", "那个女"})) {
+            // 能力边界：走 gimbal_intent 的单一实现（词表在头文件里）
+            if (gimbal_intent::is_out_of_scope_desc(q)) {
                 out = std::string("这个我做不到 —— 云台只能按 COCO 80 个类别追，认不出"
                                   "\"外卖员\"\"穿红衣服的人\"这种描述。最接近的是\"人\"，"
                                   "要我改成追人吗？（说\"用云台追人\"就行）");
                 return true;
             }
 
+            // ★ 类别缺失怎么办 —— 这里原来直接反问，是最差的选择（2026-12-09 晚改）。
+            //
+            //   分清两件事：
+            //     「追那个」「追它」       = **个体指认**（用户指着画面里某个具体目标）
+            //                              系统只支持类别 → 真的做不到 → 报现状+给选项
+            //     「启动舵机追踪」「开始跟踪」= **状态切换**（用户没说目标，是要它跑起来）
+            //                              设备自己记着类别 → 沿用即可，不是做不到
+            //
+            //   原来的代码把两者都反问成"要把云台转向谁？"，对第二种是错的：
+            //   用户在说"启动"，系统却让他指认目标。而 `SET MODE track`
+            //   根本不需要 class —— 反问等于假装不知道自己知道的事。
+            //
+            //   判据：句中有状态切换词（启动/开始/继续/恢复/启用）→ 沿用设备类别。
+            //   没有 → 个体指认 → 报现状 + 给可执行选项（**不用问句**）。
+            std::string explicit_class = cls;        // 非空 = 用户本轮明确说了目标
             if (cls.empty()) {
-                out = "要把云台转向谁？我只能按类别追，说\"追人\"或\"追车\"就行。";
-                return true;
+                if (wants_start) {
+                    // 状态切换型：沿用设备当前类别；设备也没有就用 person
+                    cls = dev_class.empty() ? "person" : dev_class;
+                } else {
+                    // 个体指认型：报现状 + 给选项，不反问
+                    out = "云台现在" + dev_mode + "模式";
+                    if (!dev_class.empty()) out += "，类别是" + dev_class_zh;
+                    out += "。我只能按类别追 —— 要换就说\"追车\"\"追杯子\"这类。";
+                    return true;
+                }
             }
 
-            const std::string r = gimbal_ctl_query("SET CLASS " + cls);
-            if (r.rfind("OK", 0) != 0) {
-                out = "云台不认这个类别（只支持 COCO 80 类，比如人、车、杯子）。";
-                return true;
+            // 只有"用户本轮明确说了目标"才需要 SET CLASS。
+            // 沿用设备类别时多发一条 SET CLASS 是多余写，还可能覆盖掉
+            // 设备上刚被别的入口改过的值。
+            if (!explicit_class.empty()) {
+                const std::string r = gimbal_ctl_query("SET CLASS " + cls);
+                if (r.rfind("OK", 0) != 0) {
+                    out = "云台不认这个类别（只支持 COCO 80 类，比如人、车、杯子）。";
+                    return true;
+                }
             }
             const std::string mode_r = gimbal_ctl_query("SET MODE track");
             if (mode_r.rfind("OK", 0) != 0) {
@@ -2062,7 +2149,19 @@ bool try_fast_path(const std::string& q, std::string& out) {
                 out = "命令发出去了，但回读到的类别是 " + rb_cls + "，不是 " + cls + "。没设成功。";
                 return true;
             }
-            out = "好，云台现在追" + name + "。";
+            // ★ 回复必须自述"类别从哪来的"（2026-12-09 晚）：
+            //   用户说了目标 → 直接报
+            //   用户没说（"启动舵机"）→ 必须说"沿用了当前的类别"或"用了默认"
+            //   否则用户会以为是自己刚才说的目标生效了，实际是旧值。
+            if (!explicit_class.empty()) {
+                out = "好，云台现在追" + name + "。";
+            } else if (dev_class.empty()) {
+                out = "云台按默认类别开始追" + name + "（你还没指定过目标）。"
+                      "要换就说\"追车\"或\"追杯子\"。";
+            } else {
+                out = "好，云台开始追踪了，追" + name +
+                      "（你没说换目标，我沿用了当前的类别）。";
+            }
             if (hvt != "true") out += "画面里暂时没有" + name + "，它会保持不动等目标进来。";
             return true;
         }
