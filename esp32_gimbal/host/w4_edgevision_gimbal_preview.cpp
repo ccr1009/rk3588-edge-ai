@@ -2750,6 +2750,25 @@ static void* thread_b_infer(void* arg) {
                 }
                 has_target = false;      // 手动模式不追目标，HUD 显示 MANUAL
             }
+
+            // ★ home 是**一次性动作**，做完必须回落到 track（2026-12-09 修）。
+            //
+            // 踩过的坑：控制面 `HOME` 把 mode 置成 GM_HOME 后一直停在那里，
+            //   云台回到启动姿态就不再追人 —— 用户说"云台回中"，之后云台就永远不动了，
+            //   而界面上看着一切正常（pan/tilt 就是启动姿态，本来也不该变）。
+            //   实测：回中后 GET STATUS 的 mode 一直是 "home"。
+            //
+            // 语义上 home/hold/point 是"动作"，track 是"模式"。动作做完该回到默认模式，
+            // 否则每用一次就多一个"云台停了但没人知道为什么"的状态。
+            // 只有 hold 例外 —— 它本来就是"让它停住"，是持续语义。
+            if (cs.mode == GM_HOME) {
+                pthread_mutex_lock(&g_ctl.lock);
+                if (g_ctl.mode == GM_HOME) {        // 别覆盖用户在这两帧里新下的命令
+                    g_ctl.mode = GM_TRACK;
+                    g_ctl.gen++;
+                }
+                pthread_mutex_unlock(&g_ctl.lock);
+            }
         }
 
         const bool track_mode = (cs.mode == GM_TRACK);

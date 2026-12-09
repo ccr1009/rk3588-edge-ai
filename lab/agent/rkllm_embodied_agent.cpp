@@ -1914,6 +1914,19 @@ bool try_fast_path(const std::string& q, std::string& out) {
     if (has_any(q, {"舵机", "云台", "伺服", "gimbal"})) {
         const std::string probe = gimbal_probe();
 
+        // ★ 先判"这是不是在问状态"，再判"这是不是在下指令"（2026-12-09 修）。
+        //
+        // 踩过的坑："云台现在在追什么"里有"追"字 → wants_action=true →
+        //   走进追目标的确定性分支 → 从句子找不到类名 → 反问"要转向谁？"
+        //   用户问的是现状，得到的是反问。**疑问句里的"追"不是祈使句的"追"。**
+        //
+        // 判据用疑问标记而不是语气词：含"什么/什么/哪/几/吗/呢/是不是/什么类别"
+        //   且不含明确的祈使语气（追吧/追人/追车）→ 当状态询问。
+        // 宁可多答一次状态（安全、可读），也不能把问句执行成动作。
+        const bool is_question =
+            has_any(q, {"什么", "哪个", "哪一个", "哪类", "哪儿", "哪里", "吗",
+                        "呢", "几", "是不是", "有没有", "在追", "追的"});
+
         // 控制动作（"追那辆车""回中""停住"）走确定性分支，**不走 LLM**。
         //
         // 为什么不交给 2B 模型（2026-12-09 回归实测）：
@@ -1923,9 +1936,9 @@ bool try_fast_path(const std::string& q, std::string& out) {
         //      最后汇报变成了 LED 的内容（灯还被 guard 拒了）。
         //   这和"打开看板"走快速通道是同一个判断：**意图明确的祈使句不该问模型**。
         //   拿不准的一律 return false 交回 LLM（比如"看看画面里有什么，然后决定追谁"）。
-        const bool wants_action = has_any(q, {"追", "跟着", "锁定"});
-        const bool wants_home   = has_any(q, {"回中", "归位", "回正", "复位"});
-        const bool wants_hold   = has_any(q, {"停住", "冻结", "别动", "停下"});
+        const bool wants_action = !is_question && has_any(q, {"追", "跟着", "锁定"});
+        const bool wants_home   = !is_question && has_any(q, {"回中", "归位", "回正", "复位"});
+        const bool wants_hold   = !is_question && has_any(q, {"停住", "冻结", "别动", "停下"});
 
         if ((wants_action || wants_home || wants_hold) &&
             probe.find("\"status\": \"alive\"") != std::string::npos) {
@@ -1976,6 +1989,24 @@ bool try_fast_path(const std::string& q, std::string& out) {
                     : has_any(q, {"cup"})        ? "cup" : "car";
             }
 
+            // ★ 能力边界必须在 `if (cls.empty())` **之前**判（2026-12-09 修）。
+            //
+            // 为什么要特意写这条注释：我第一版就把它放在了 cls.empty() 后面，
+            // 于是"用云台追外卖员"先命中 empty → 答"要把云台转向谁？"，
+            // 那条精心写的边界说明**永远走不到**。实测才发现的。
+            // 教训：分支的顺序本身就是逻辑，靠"看起来写了"不算数，必须跑一遍。
+            //
+            // 为什么这条说明值得写：含糊的拒绝等于撒谎。用户听到"要把云台转向谁"，
+            // 会以为是自己没说清楚，然后反复换说法试，最后以为功能坏了。
+            // 正确做法：先明确"不支持这个描述"，再给出最接近的可行项。
+            if (has_any(q, {"外卖员", "快递", "保安", "工人", "司机",
+                            "穿红", "穿蓝", "戴帽", "背书包", "那个男", "那个女"})) {
+                out = std::string("这个我做不到 —— 云台只能按 COCO 80 个类别追，认不出"
+                                  "\"外卖员\"\"穿红衣服的人\"这种描述。最接近的是\"人\"，"
+                                  "要我改成追人吗？（说\"用云台追人\"就行）");
+                return true;
+            }
+
             if (cls.empty()) {
                 out = "要把云台转向谁？我只能按类别追，说\"追人\"或\"追车\"就行。";
                 return true;
@@ -2020,6 +2051,24 @@ bool try_fast_path(const std::string& q, std::string& out) {
         std::string status = extract_json_field(probe, "status");
         std::string verdict = extract_json_field(probe, "verdict");
 
+        // COCO 类名 → 中文。回答里"正在追 person"这种中英混说，TTS 念出来很怪。
+        // 只覆盖演示/日常会说的十来个；其余原样输出（总比译错强）。
+        auto cls_zh = [](const std::string& c) -> std::string {
+            if (c == "person")     return "人";
+            if (c == "car")        return "车";
+            if (c == "truck")      return "卡车";
+            if (c == "bus")        return "公交";
+            if (c == "motorcycle") return "摩托车";
+            if (c == "bicycle")    return "自行车";
+            if (c == "cell phone") return "手机";
+            if (c == "cup")        return "杯子";
+            if (c == "bottle")     return "瓶子";
+            if (c == "chair")      return "椅子";
+            if (c == "dog")        return "狗";
+            if (c == "cat")        return "猫";
+            return c;
+        };
+
         // 问"接入了吗/接上了吗/在不在"—— 用户问的是**硬件在不在**，不是视角姿态。
         // 2026-12-08 那句"舵机云台还没接入"就是问这个。答的时候必须先答
         // "接没接"（是/否），再补一句现在在干什么，顺序反了等于没回答。
@@ -2039,7 +2088,7 @@ bool try_fast_path(const std::string& q, std::string& out) {
                        " 度、tilt " + extract_json_field(probe, "tilt") + " 度，";
                 const std::string hvt = extract_json_field(probe, "has_target");
                 out += (hvt == "true")
-                     ? "正在追 " + extract_json_field(probe, "target_class") + "。"
+                     ? "正在追 " + cls_zh(extract_json_field(probe, "target_class")) + "。"
                      : "暂时没有可追的目标。";
                 (void)bsvc;
                 return true;
@@ -2072,6 +2121,31 @@ bool try_fast_path(const std::string& q, std::string& out) {
             const std::string fps  = extract_json_field(probe, "fps");
             const std::string rej  = extract_json_field(probe, "rejected");
             const std::string why  = extract_json_field(probe, "reject_reason");
+            const std::string mode = extract_json_field(probe, "mode");
+
+            // cls_zh 已在外层定义（状态询问与"在追什么"共用一份，
+            // 两份拷贝必然漂移 —— 这是本项目反复踩的"同一件事存两处"）。
+            const std::string cls_cn = cls_zh(cls);
+
+            // 问"在追什么"要直说类别，而不是绕一圈讲几何。
+            // 2026-12-09 实测：问"云台现在在追什么"，原来答的是
+            // "画面里的人被质量筛选拒了…" —— 那是"为什么没在追"，不是"追什么"。
+            const bool asks_what =
+                has_any(q, {"追什么", "追的什么", "追哪", "追哪类", "什么目标",
+                            "哪个目标", "什么类别", "追谁"});
+            if (asks_what) {
+                out = (mode == "track") ? ("云台现在追的是" + cls_cn + "这一类。")
+                                        : ("云台现在不在追踪模式（" + mode + "），"
+                                           "上一轮设的类别是" + cls_cn + "。");
+                if (hvt == "true") {
+                    out += "画面里现在有" + cls_cn + "，pan " + pan + " 度、tilt " + tilt + " 度。";
+                } else if (rej != "0" && !why.empty() && why != "-") {
+                    out += "画面里有" + cls_cn + "但被质量筛选拒了，所以没在追。";
+                } else {
+                    out += "画面里现在没有" + cls_cn + "。";
+                }
+                return true;
+            }
 
             if (hvt != "true") {
                 out = "云台在跑，pan " + pan + " 度、tilt " + tilt + " 度，";
@@ -2081,20 +2155,20 @@ bool try_fast_path(const std::string& q, std::string& out) {
                                        : (why == "side_cut")  ? "左右出画"
                                        : (why == "aspect")    ? "长宽比异常"
                                        : why;
-                    out += "但画面里的人被质量筛选拒了（" + why_zh + "），所以没在追。";
+                    out += "但画面里的" + cls_cn + "被质量筛选拒了（" + why_zh + "），所以没在追。";
                 } else {
-                    out += "画面里没有可追的" + cls + "目标，所以保持不动。";
+                    out += "画面里没有可追的" + cls_cn + "目标，所以保持不动。";
                 }
             } else if (lock == "true") {
-                out = "云台正在锁定" + cls + "，pan " + pan + " 度、tilt " + tilt + " 度。";
+                out = "云台正在锁定" + cls_cn + "，pan " + pan + " 度、tilt " + tilt + " 度。";
             } else {
                 // SATURATED 必须单独说：云台在追但已经顶到软限位，
                 // 这时"正在追"是误导 —— 它其实追不动了，目标在视野外。
                 const std::string st = extract_json_field(probe, "state");
                 out = (st == "SATURATED")
-                    ? ("云台在追" + cls + "，但已经顶到限位（pan " + pan + " 度），"
+                    ? ("云台在追" + cls_cn + "，但已经顶到限位（pan " + pan + " 度），"
                        "目标跑出视野了。要么目标走太远，要么初始朝向不对。")
-                    : ("云台正在追" + cls + "，pan " + pan + " 度、tilt " + tilt + " 度。");
+                    : ("云台正在追" + cls_cn + "，pan " + pan + " 度、tilt " + tilt + " 度。");
             }
             return true;
         }
