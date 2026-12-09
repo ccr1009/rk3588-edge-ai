@@ -11,6 +11,13 @@ Documentation=file:///root/lab/w4_edgevision_gimbal_preview.cpp
 Requires=gimbal-bridge.service
 After=network.target gimbal-bridge.service
 
+# 相机坏了会一直失败重启 → 限流，避免把 journal 刷爆。
+# ★ StartLimit* 必须放 [Unit]：放 [Service] 会被 systemd 忽略并刷
+#   "Unknown key name 'StartLimitIntervalSec' in section 'Service'"。
+#   2026-12-09 实测踩到 —— journal 里六条一模一样的 warning，限流其实没生效。
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
 # 与 9000 网关 / 8080 预览 / 8090 摄像头看板互斥：这几个都抢同一颗 UVC。
 # 不在 unit 层写 Conflicts= —— 那是**静默 stop**，用户看不到自己的推流断了。
 # 由 Agent 的 control_service 在 start 前用 fuser 探测并如实拒绝（见
@@ -44,11 +51,12 @@ TimeoutStopSec=5
 # 看到 `systemctl status` 显示 failed 会以为出了问题。
 SuccessExitStatus=SIGKILL
 
+# 相机坏了会一直失败重启 → 限制次数，避免把 journal 刷爆。
+# ★ StartLimit* 必须放 [Unit]，放 [Service] 会被 systemd 忽略并刷
+#   "Unknown key name 'StartLimitIntervalSec' in section 'Service'"。
+#   2026-12-09 实测踩到：日志里六条一样的 warning，而限流根本没生效。
 Restart=on-failure
 RestartSec=3
-# 相机坏了会一直失败重启 → 限制次数，避免把 journal 刷爆
-StartLimitIntervalSec=120
-StartLimitBurst=5
 
 StandardOutput=append:/tmp/gimbal_tracker.log
 StandardError=append:/tmp/gimbal_tracker.log
