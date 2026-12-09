@@ -1,82 +1,78 @@
 #!/bin/bash
-# 一键运行：一体化云台追踪 + 网页预览
+# 一键运行：一体化云台追踪 + 网页预览（手动方式，**绕开 systemd**）
+#
+# ★ 2026-12-09 重写。旧版有三处过期：
+#   ① 默认 CAM=/dev/video81 —— 那颗摄像头 2026-11-11 起硬件损坏（抓帧恒 0 字节），
+#      现行是 /dev/video83；
+#   ② 默认 GIMBAL=/dev/ttyUSB0 —— 那条路根本不通（内核只编了 CH341 没编 CH343，
+#      原生 USB CDC 又缺 CONFIG_USB_ACM）。现行走 `--bridge 127.0.0.1:9100`；
+#   ③ 会 `--no-tilt` 关掉 tilt —— 双轴 2026-11-22 就跑通了，关掉等于退化。
+#
+# ★ 什么时候还用它：想在**不装 systemd** 的情况下临时起一个（调试、换参数试跑）。
+#   日常请用： systemctl start gimbal-bridge gimbal-tracker
+#   两者只能有一个在跑 —— 都抢 /dev/video83 和 8080/9000。
 #
 # 用法：
-#   bash run_gimbal_tracking.sh                 # 追踪 pan（tilt 自动禁用，因为没接舵机）
-#   bash run_gimbal_tracking.sh --tilt           # 双轴（接上第二颗舵机后用）
-#   bash run_gimbal_tracking.sh ""               # 纯预览（不驱动云台，给 edgevision 替代用）
-#   bash run_gimbal_tracking.sh --smooth 0.5     # 调滤波系数
-#
-# 这个脚本会：
-#   1. 停掉 edgevision 网关（释放 /dev/video81，UVC 不支持双开）
-#   2. 启动一体化程序，同时提供：
-#        - 9000 检测流（248B 定长帧，与原网关协议完全一致，Agent 可直连）
-#        - 8080 网页预览（MJPEG + 云台状态面板）
-#        - 串口驱动 ESP32 云台（可选）
-#
-# 为什么必须停网关：/dev/video81 是 UVC 设备，只允许一个进程打开。
-# 这是本项目 AGENTS.md 第⑥条记录的资源互斥问题。
+#   bash run_gimbal_tracking.sh                       # 追人（默认）
+#   bash run_gimbal_tracking.sh --target-class car    # 追车
+#   bash run_gimbal_tracking.sh ""                    # 纯预览（不驱动云台）
+#   bash run_gimbal_tracking.sh --target-class car --ctl-port 0   # 关控制面
 set -u
 
-GIMBAL="${GIMBAL_PORT:-/dev/ttyUSB0}"
-CAM="${CAM_DEV:-/dev/video81}"
+CAM="${CAM_DEV:-/dev/video83}"
+BRIDGE="${BRIDGE_ADDR:-127.0.0.1:9100}"
 EXTRA="$*"
 
 echo "=============================================================="
-echo " 一体化云台追踪 + 网页预览"
+echo " 一体化云台追踪 + 网页预览（手动模式）"
 echo "=============================================================="
 echo
 
-# ---- 1. 释放摄像头 ----
-echo "[1/3] 停 edgevision 网关（释放 $CAM）"
-systemctl stop edgevision 2>/dev/null
-sleep 1
-if pgrep -f w4_edgevision_gateway >/dev/null 2>&1; then
-    pkill -9 -f w4_edgevision_gateway
-    sleep 1
-fi
-echo "      网关已停 ✓"
-
-# ★ 还要杀掉【上一次的自己】。
+# ---- 1. 抢摄像头前先确认没有别人在用 ----
 #
-# 2026-11-11 踩到：脚本原来只杀网关，不管残留的预览进程。
-# 如果上一次 w4_edgevision_gimbal_preview 没退干净（Ctrl-Z 挂起 / 被 Aborted 后
-# 父进程仍在 / 在别的 tty 里还开着），它就一直占着 $CAM。
-# UVC 是单进程独占，新实例的 open() 有时**照样成功**，但 DQBUF 永远拿不到帧 ——
-# 表现就是满屏 `select() timeout`，看着像"摄像头坏了"，其实是被另一个进程吃掉了帧。
-# 判据：`fuser -v $CAM` 里出现两个以上 PID。
+# UVC 单进程独占。而且新实例 open() 有时**照样成功**、只是永远 DQBUF 不到帧 ——
+# 表现就是满屏 select() timeout，看着像"摄像头坏了"，其实是被别的进程吃掉了。
+# 所以每种占用者都要点名 + 给出一句"该停谁"。
+echo "[1/3] 确认 $CAM 没被占用"
+for svc in gimbal-tracker edgevision edgevision-preview edgevision-dashboard-cam; do
+    if systemctl is-active --quiet "$svc" 2>/dev/null; then
+        echo "      [!] $svc 正在跑，它可能占着 $CAM"
+        echo "          先停: systemctl stop $svc"
+        echo "          （本脚本不会替你停 —— 悄悄顶掉别人的推流是本项目明令禁止的）"
+        exit 2
+    fi
+done
 if pgrep -f 'w4_edgevision_gimbal_preview' >/dev/null 2>&1; then
-    echo "      [!] 发现残留的预览进程，先杀掉："
+    echo "      [!] 已有 w4_edgevision_gimbal_preview 在跑："
     pgrep -af 'w4_edgevision_gimbal_preview' | sed 's/^/          /'
-    pkill -9 -f 'w4_edgevision_gimbal_preview'
-    sleep 1
+    echo "          先 pkill -9 -f w4_edgevision_gimbal_preview"
+    exit 2
 fi
-
-# 再确认设备真的没人占（fuser 报 PID 但 ps 查不到 = 陈旧内核记录，不算占用）
 if command -v fuser >/dev/null 2>&1; then
-    USERS=$(fuser "$CAM" 2>/dev/null)
-    if [ -n "$USERS" ]; then
-        LIVE=""
-        for pid in $USERS; do
-            kill -0 "$pid" 2>/dev/null && LIVE="$LIVE $pid"
-        done
-        if [ -n "$LIVE" ]; then
-            echo "      [!] $CAM 仍被占用:$LIVE"
-            echo "          如果不是你认识的进程，试试 bash /root/esp32_gimbal/uvc_recover.sh"
-        else
-            echo "      $CAM 无存活占用者 ✓（fuser 报的是陈旧记录）"
-        fi
+    USERS=$(fuser "$CAM" 2>/dev/null || true)
+    LIVE=""
+    for pid in $USERS; do kill -0 "$pid" 2>/dev/null && LIVE="$LIVE $pid"; done
+    if [ -n "$LIVE" ]; then
+        echo "      [!] $CAM 仍被占用:$LIVE（不是本项目进程）"
+        echo "          排查: fuser -v $CAM ；必要时 bash /root/esp32_gimbal/uvc_recover.sh"
+        exit 2
     fi
 fi
+echo "      $CAM 空闲 ✓"
 
-# ---- 2. 检查串口 ----
+# ---- 2. 确认桥接在监听 ----
+#
+# 为什么不直接 --gimbal /dev/ttyUSB0：
+#   板上内核只编了 CH341、没编 CH343，且 CONFIG_USB_ACM 没开 —— 两条系统串口路都不通。
+#   pyusb 在用户态直驱 USB CDC 是唯一可用的通路（见 gimbal-bridge.service 的注释）。
 echo
-echo "[2/3] 检查云台串口"
-if [ -n "$GIMBAL" ] && [ -e "$GIMBAL" ]; then
-    echo "      $GIMBAL 存在 ✓"
-    GIMBAL_ARG="--gimbal $GIMBAL"
+echo "[2/3] 检查云台桥接 $BRIDGE"
+if ss -ltn 2>/dev/null | grep -q "127.0.0.1:9100"; then
+    echo "      桥接在监听 ✓（gimbal-bridge.service）"
+    GIMBAL_ARG="--bridge $BRIDGE"
 else
-    echo "      [!] 串口不存在，以纯预览模式启动"
+    echo "      [!] 9100 没在监听 —— 云台会不可控，退化成纯预览"
+    echo "          起桥接: systemctl start gimbal-bridge"
     GIMBAL_ARG=""
 fi
 
@@ -85,15 +81,11 @@ echo
 echo "[3/3] 启动"
 echo "      网页: http://<板子IP>:8080/"
 echo "      检测流: tcp://<板子IP>:9000"
+echo "      控制面: tcp://127.0.0.1:9101（Agent 用的就是这个）"
 echo
 cd /root/lab || exit 1
 
 if [ -n "$GIMBAL_ARG" ]; then
-    # 默认禁用 tilt：第二颗舵机还没接，开着会一路顶到 ±45° 浪费指令
-    case "$EXTRA" in
-        *--tilt*) ;;   # 用户显式要双轴
-        *) EXTRA="$EXTRA --no-tilt" ;;
-    esac
     exec ./w4_edgevision_gimbal_preview "$CAM" $GIMBAL_ARG $EXTRA
 else
     exec ./w4_edgevision_gimbal_preview "$CAM" $EXTRA

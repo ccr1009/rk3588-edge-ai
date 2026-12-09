@@ -133,11 +133,12 @@ echo "[5] systemd unit 与 control_service 别名一致性"
 # 否则 clone 下来装不全，Agent 调用会失败。
 missing=""
 for u in edgevision edgevision-dashboard edgevision-dashboard-cam \
-         edgevision-patrol edgevision-preview voice-gateway tts-daemon; do
+         edgevision-patrol edgevision-preview voice-gateway tts-daemon \
+         gimbal-tracker gimbal-bridge; do
     [ -f "lab/services/$u.service" ] || missing="$missing $u"
 done
 if [ -z "$missing" ]; then
-    pass "7 个 unit 全部存在（含 9000 网关 edgevision.service）"
+    pass "9 个 unit 全部存在（含 9000 网关 edgevision.service 与云台两个）"
 else
     fail "缺少 unit：$missing"
 fi
@@ -194,7 +195,7 @@ if [ "$FAILED" -eq 0 ]; then
     echo "=================================================================="
     echo ""
     echo "注意：本脚本只覆盖「不依赖硬件」的检查。"
-    echo "      板端回归（Agent 12 用例 / regress 20 条）仍需："
+    echo "      板端回归（Agent 12 用例 / regress 23 条）仍需："
     echo "        ./scripts/run_board_tests.sh"
     exit 0
 else

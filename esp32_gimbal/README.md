@@ -47,7 +47,23 @@ NPU 17.0 ms + Dec 3.2 ms | 30.0 FPS | Gimbal P+12.3 T-16.4 | LOCK
 
 ---
 
-> **状态（2026-11-22 更新）—— 双轴追踪已完整验证跑通**
+> **状态（2026-12-09 更新）—— 已接入 Agent，支持多类别追踪**
+>
+> **2026-12-09 新增**（详见 `docs/CURRENT_STATUS.md` 的「12-09 云台接入」一节）：
+> - ✅ **Agent 能查能控**：`get_gimbal_status` / `control_gimbal(action, target)`。
+>   状态是**现查**的（`lsusb` / `systemctl` / `9101` 三处真源，四态分流），
+>   不再有写死的「还没接入」——那句是 2026-11-12 的止血，硬件 11-17 接上后忘了删，
+>   导致 12-08 用户问云台被答「没接入」（TROUBLESHOOTING 第 59 条）。
+> - ✅ **控制面 `127.0.0.1:9101`**（独立线程 + `select(200ms)`）。
+>   **不能挂在 8080 上**：实测有 `/stream` 客户端时 `/status` **4004 ms 超时**，而 9101 同期 **0.7 ms**。
+> - ✅ **多类别追踪**：`--target-class <名字|下标>`，COCO 80 类任选（原来写死 `person`）。
+>   锁定迟滞 + 相机运动补偿抽成 `host/gimbal_target.hpp` 纯函数，**43 项单测**
+>   （`g++ -O2 -std=c++17 -I. -o /tmp/t test_target_select.cpp && /tmp/t`）。
+> - ✅ **unit 重写并收进 `lab/services/`**：`Requires=gimbal-bridge`、`ExecStartPre` 等 9100、
+>   `Restart=on-failure`、`KillSignal=SIGKILL`，参数走 `/etc/default/gimbal-tracker`。
+>   此前 unit 里写的是 `.v2` 而板上跑 `v6_home` —— 又一个「同一件事存两处」。
+>
+> **状态（2026-11-22）—— 双轴追踪已完整验证跑通**
 >
 > **实测验证结论**（用户 2026-11-22 实际使用确认）：
 > - ✅ **追人稳定，不振荡** —— tilt 分轴限幅后，转身/蹲起/走动都能跟住，
@@ -63,6 +79,7 @@ NPU 17.0 ms + Dec 3.2 ms | 30.0 FPS | Gimbal P+12.3 T-16.4 | LOCK
 > - ✅ 三线程流水线（采集/推理/显示）重叠，`30.0 FPS`（相机硬件上限）
 > - ✅ 控制延迟 **39 → 22.4 ms（−43%）**；帧间插值 `S 40ms` 生效
 > - ✅ 服务化：`gimbal-bridge.service` + `gimbal-tracker.service`
+>   （unit 本体现在在 `lab/services/`，本目录只留说明）
 >
 > **历史里程碑**（保留）：
 > - ✅ 固件烧录 + 硬件自检 5/5（2026-11-03）
@@ -76,6 +93,8 @@ NPU 17.0 ms + Dec 3.2 ms | 30.0 FPS | Gimbal P+12.3 T-16.4 | LOCK
 > - ⚠️ pan 方向由 `g_rotate` 自动推导，**不要手动加 `--invert-pan`**（会双重翻转）
 > - ⚠️ 与 `edgevision-preview.service` / `edgevision-dashboard-cam.service`
 >   **抢占摄像头与 8080 端口**，跑云台前需先停它们（已 disable）
+> - ⚠️ **近场人像仍会被 `top_cut` 拒**（框占画面 >70%，头出画）—— 几何约束，
+>   见 8.7.5，不是本次改坏的。`/status` 的 `reject_reason` 会写明原因。
 
 ---
 

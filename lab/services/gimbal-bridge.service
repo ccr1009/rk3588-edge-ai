@@ -1,0 +1,29 @@
+[Unit]
+Description=EdgeVision Gimbal USB Bridge (TCP 9100 -> pyusb -> ESP32-S3)
+Documentation=file:///root/esp32_gimbal/gimbal_bridge.py
+After=network.target
+# tracker 依赖本服务（它 Requires=gimbal-bridge），这里只保证先起。
+Before=gimbal-tracker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/root/esp32_gimbal
+
+# ★ 为什么要 Python 中转（2026-11-04 实测）：
+#   EVM3588-B 内核没编 CONFIG_USB_ACM，ESP32 的原生 USB CDC 建不出 /dev/ttyACM0；
+#   走 TTL 又只有 CH341、没有 CH343，/dev/ttyUSB0 也建不出来
+#   （ch341_open 报 "failed to submit interrupt urb: -22"）。
+#   两条系统串口路都不通，只剩 pyusb 在用户态直驱 CDC-ACM。
+#   实测：I -> GPIN 14 15，Q -> S 0.0 0.0 1。
+ExecStart=/root/rknn_env/bin/python /root/esp32_gimbal/gimbal_bridge.py --port 9100
+
+# 桥接挂了 = USB 断了/ESP32 掉线。USB 常常自己回来（重新枚举），
+# 所以这里让它一直重试；不做 StartLimit 限制，否则拔插几次就彻底停摆。
+Restart=always
+RestartSec=2
+
+StandardOutput=append:/tmp/gimbal_bridge.log
+StandardError=append:/tmp/gimbal_bridge.log
+
+[Install]
+WantedBy=multi-user.target

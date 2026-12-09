@@ -50,6 +50,11 @@ static int g_start_in_turn = 0;
 // 一轮里既然在处理服务请求，就不该再动灯。
 static bool g_service_in_turn = false;
 
+// 本轮是否在操作"舵机/云台"。用于代码级拦"把云台请求误当成 voice 服务"
+// —— prompt 里写了约束，但 2B 模型照样会犯（2026-11-12 实测 Agent 自杀）。
+// 按本仓库的既定原则：B 类问题（模型行为）**必须落到代码上**，不能只靠 prompt。
+static bool g_gimbal_in_turn = false;
+
 int callback(RKLLMResult *result, void *userdata, LLMCallState state) {
     if (state == RKLLM_RUN_NORMAL) {
         if (!g_quiet) std::cout << result->text << std::flush;
@@ -894,6 +899,13 @@ static const ServiceEntry kServices[] = {
     // 实测 29.5 fps，比 mp4 还快），而 --cam 参数原先没接进 unit，
     // Agent 只能开 mp4。两个独立 unit 让用户能明确选"视频"还是"摄像头"。
     {"dashboard_cam", "edgevision-dashboard-cam", "车辆检测看板-摄像头模式 (HTTP :8090, 真 3D 框 + BEV 雷达)"},
+    // 2026-12-09 新增：云台追踪。
+    // 为什么这次必须进服务表：2026-11-12 那次 Agent 自杀事故的根因就是
+    // **服务表里没有舵机**，模型只能从 6 个里挑一个最像的，挑中了 voice。
+    // 把它放进表里是"根因级"的修法；只在 prompt 里写"不许调"是"症状级"的。
+    // 操作云台用专用工具 control_gimbal（追哪类/回中/指角度），
+    // 这里的 alias 只负责 start/stop/status 这个进程。
+    {"gimbal",    "gimbal-tracker",       "云台追踪 (2轴舵机 + NPU 检测 + :9101 控制面, 独占摄像头)"},
 };
 static const int kServiceCount = (int)(sizeof(kServices) / sizeof(kServices[0]));
 
@@ -978,6 +990,23 @@ static std::string dashboard_cam_from_env() {
     while (std::getline(f, line)) {
         if (line.rfind("DASH_CAM=", 0) == 0) {
             std::string v = line.substr(9);
+            while (!v.empty() && (v.back() == '\r' || v.back() == ' ')) v.pop_back();
+            return v;
+        }
+    }
+    return "/dev/video83";
+}
+
+// 云台追踪读的摄像头设备，同样从 EnvironmentFile 读。
+// 为什么不能复用 service_cam("edgevision")：gimbal 有自己的 /etc/default 文件，
+// 两者可以是不同设备（实测就是 —— 网关用 video83，云台也用 video83，
+// 但如果哪天把网关挪到 video81，这里不能跟着变）。
+static std::string gimbal_cam_from_env() {
+    std::ifstream f("/etc/default/gimbal-tracker");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("GIMBAL_CAM=", 0) == 0) {
+            std::string v = line.substr(11);
             while (!v.empty() && (v.back() == '\r' || v.back() == ' ')) v.pop_back();
             return v;
         }
@@ -1101,11 +1130,12 @@ std::string tool_control_service(const std::string& name, const std::string& act
     if (action == "start") {
         const std::string alias = svc->alias;
         const bool uses_cam = (alias == "preview" || alias == "gateway" ||
-                               alias == "dashboard_cam");
+                               alias == "dashboard_cam" || alias == "gimbal");
         if (uses_cam) {
             std::string want_dev;
             if (alias == "preview")            want_dev = preview_cam_from_env();
             else if (alias == "dashboard_cam") want_dev = dashboard_cam_from_env();
+            else if (alias == "gimbal")        want_dev = gimbal_cam_from_env();
             else                               want_dev = service_cam("edgevision");
 
             // 目标设备标定不出来时不做拦截（可能是改成 mp4 文件了，不再抢摄像头）
@@ -1128,7 +1158,7 @@ std::string tool_control_service(const std::string& name, const std::string& act
                     // 查清"是谁占着"，好让回答具体可操作
                     std::string by = "未知进程";
                     const char* cands[] = {"edgevision", "edgevision-preview",
-                                           "edgevision-dashboard-cam"};
+                                           "edgevision-dashboard-cam", "gimbal-tracker"};
                     for (const char* c : cands) {
                         if (run_cmd(std::string("systemctl is-active ") + c + " 2>&1") == "active") {
                             by = std::string("服务 ") + c;
@@ -1139,6 +1169,7 @@ std::string tool_control_service(const std::string& name, const std::string& act
                     std::string other_alias = "gateway";
                     if (by.find("edgevision-preview") != std::string::npos)         other_alias = "preview";
                     else if (by.find("edgevision-dashboard-cam") != std::string::npos) other_alias = "dashboard_cam";
+                    else if (by.find("gimbal-tracker") != std::string::npos)        other_alias = "gimbal";
 
                     ss << "\"success\": false, \"error\": \"camera_busy\", "
                        << "\"camera\": \"" << want_dev << "\", "
@@ -1244,6 +1275,327 @@ std::string tool_control_service(const std::string& name, const std::string& act
     }
 
     ss << "}]";
+    return ss.str();
+}
+
+// -------------------------------------------------------------
+// 工具 8/9: 舵机云台（2026-12-09 新增）
+//
+// 为什么这次必须重写：原来（2026-11-12 起）代码里写死了一句
+//   "舵机云台还没接入，现在控制不了。需要 ESP32-S3 通过 USB 连上板子…"
+// 并 return true 把整个 LLM 路径短路掉，system prompt 里还禁止为云台调
+// 任何 control_service。那是当时的**正确止血**（实测说"启动舵机跟随"时，
+// 2B 模型去调了 control_service(name=voice)，把 Agent 自己关掉了）。
+//
+// 但 2026-11-17 云台就接上并跑通了，代码里这句话没人回来删 ——
+// 结果 2026-12-08 用户问云台，Agent 斩钉截铁地说"还没接入"，
+// 而当时 gimbal-tracker / gimbal-bridge 两个服务都已经跑了 1 小时 12 分。
+//
+// 教训：**不要把"运行时会变的事实"写成代码常量**。硬件在不在、服务起没起，
+// 每次都要现查。下面这个探针就是那个"现查"。
+// -------------------------------------------------------------
+#define GIMBAL_CTL_PORT 9101
+
+// 从控制面取一行 JSON。返回 "" 表示连不上（服务没跑 / 端口没开 / 进程崩了）。
+// 80ms 超时：控制面是本机 loopback，实测 0.7ms 返回，80ms 已经极宽松。
+static std::string gimbal_ctl_query(const std::string& cmd, int timeout_ms = 80) {
+    const int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return "";
+
+    struct timeval tv;
+    tv.tv_sec  = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof tv);
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof tv);
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(GIMBAL_CTL_PORT);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+    if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        close(sock);
+        return "";
+    }
+    const std::string line = cmd + "\n";
+    if (send(sock, line.c_str(), line.size(), 0) < 0) {
+        close(sock);
+        return "";
+    }
+    std::string out;
+    char buf[512];
+    // 控制面回一行就关连接，所以读一次通常就够；循环是为了兜住被拆成两个 TCP 段的情况
+    for (int i = 0; i < 4; ++i) {
+        const ssize_t n = recv(sock, buf, sizeof(buf) - 1, 0);
+        if (n <= 0) break;
+        buf[n] = '\0';
+        out += buf;
+        if (!out.empty() && out.back() == '\n') break;
+    }
+    close(sock);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return out;
+}
+
+// 三态判定：alive / degraded / unplugged
+//
+// 为什么要三态而不是两态（2026-12-09 现场就有"degraded"这一档）：
+//   服务 active 但控制面连不上 → 进程活着但卡住了（比如相机预热失败、
+//   控制面端口被别人占了）。这时说"没接入"是错的，说"正常"更是错的。
+static std::string gimbal_probe() {
+    // USB 枚举：ESP32-S3 的 VID:PID = 303a:1001。
+    // 这是"物理上插着没有"的判据，与 systemd 无关。
+    const std::string usb = run_cmd("lsusb 2>/dev/null | grep -c '303a:1001'");
+    const bool usb_ok = (usb == "1" || (usb.size() > 1 && usb[0] != '0'));
+
+    const std::string tracker = run_cmd("systemctl is-active gimbal-tracker 2>&1");
+    const std::string bridge  = run_cmd("systemctl is-active gimbal-bridge 2>&1");
+
+    const std::string st = gimbal_ctl_query("GET STATUS");
+
+    std::stringstream ss;
+    ss << "[{\"device\": \"ESP32-S3 云台（2 轴 DS3120，USB CDC 直连）\", ";
+
+    if (!st.empty() && st[0] == '{') {
+        // ── alive：控制面应答了，数据是真的 ───────────────────────
+        const std::string pan     = extract_json_field(st, "pan");
+        const std::string tilt    = extract_json_field(st, "tilt");
+        const std::string locked  = extract_json_field(st, "locked");
+        const std::string hvt     = extract_json_field(st, "has_target");
+        const std::string cls     = extract_json_field(st, "target_class_name");
+        const std::string mode    = extract_json_field(st, "mode");
+        const std::string det     = extract_json_field(st, "det_count");
+        const std::string rej     = extract_json_field(st, "rejected");
+        const std::string why     = extract_json_field(st, "reject_reason");
+        const std::string state   = extract_json_field(st, "state");
+        const std::string sent    = extract_json_field(st, "sent");
+        const std::string errs    = extract_json_field(st, "errors");
+        const std::string fps     = extract_json_field(st, "fps");
+        const std::string npu     = extract_json_field(st, "npu_ms");
+
+        ss << "\"status\": \"alive\", "
+           << "\"tracker_service\": \"" << tracker << "\", "
+           << "\"bridge_service\": \"" << bridge << "\", "
+           << "\"usb_enum\": " << (usb_ok ? "true" : "false") << ", "
+           << "\"pan\": " << (pan.empty() ? "0" : pan.c_str()) << ", "
+           << "\"tilt\": " << (tilt.empty() ? "0" : tilt.c_str()) << ", "
+           << "\"mode\": \"" << mode << "\", "
+           << "\"target_class\": \"" << cls << "\", "
+           << "\"has_target\": " << (hvt == "true" ? "true" : "false") << ", "
+           << "\"locked\": " << (locked == "true" ? "true" : "false") << ", "
+           << "\"det_count\": " << (det.empty() ? "0" : det.c_str()) << ", "
+           << "\"rejected\": " << (rej.empty() ? "0" : rej.c_str()) << ", "
+           << "\"reject_reason\": \"" << why << "\", "
+           << "\"state\": \"" << state << "\", "
+           << "\"cmds_sent\": " << (sent.empty() ? "0" : sent.c_str()) << ", "
+           << "\"errors\": " << (errs.empty() ? "0" : errs.c_str()) << ", "
+           << "\"fps\": " << (fps.empty() ? "0" : fps.c_str()) << ", "
+           << "\"npu_ms\": " << (npu.empty() ? "0" : npu.c_str()) << ", "
+           << "\"verdict\": \"云台在运行";
+        if (hvt != "true") {
+            ss << "，但当前没有可追的 " << cls << " 目标";
+            if (rej != "0" && !why.empty() && why != "-") {
+                ss << "（画面里检出 " << rej << " 个框被质量筛选拒掉，原因: " << why
+                   << "；最常见是目标离镜头太近、头部出画）";
+            }
+        } else if (locked == "true") {
+            ss << "，已把 " << cls << " 锁在画面中心（pan " << pan << "°, tilt " << tilt << "°）";
+        } else {
+            ss << "，正在追踪 " << cls << "（pan " << pan << "°, tilt " << tilt << "°）";
+        }
+        ss << "\"}]";
+        return ss.str();
+    }
+
+    // ── 控制面不应答。分三种情况，别混成一句"没接入" ───────────────
+    //
+    // ★ 判据的主次（2026-12-09 实测踩到）：**tracker 才是"能不能控"的决定项**，
+    //   bridge 只是 USB 那一段。实测场景：tracker=inactive、bridge=active
+    //   （bridge 有 Restart=on-failure，tracker 是 Restart=no），
+    //   这时云台其实完全不可控 —— 原来写成"至少一个在跑=degraded"是错的，
+    //   会把"根本没在跑"说成"卡住了"，把人往预热/卡死方向带。
+    //   所以：tracker 不是 active → stopped；tracker active 但没应答 → degraded。
+    if (tracker != "active") {
+        ss << "\"status\": \"stopped\", "
+           << "\"tracker_service\": \"" << tracker << "\", "
+           << "\"bridge_service\": \"" << bridge << "\", "
+           << "\"usb_enum\": " << (usb_ok ? "true" : "false") << ", "
+           << "\"verdict\": \"";
+        if (usb_ok) {
+            ss << "ESP32-S3 已插在 USB 上（lsusb 可见 303a:1001），"
+                  "但 gimbal-tracker 服务没在跑（tracker=" << tracker
+               << (bridge == "active" ? "，bridge 虽然还在跑，但光有 bridge 控不了云台" : "")
+               << "）。板上服务一律不开机自启，要动云台得先手动起。";
+        } else {
+            ss << "gimbal-tracker 没在跑，而且 lsusb 里也看不到 ESP32-S3 —— "
+                  "云台确实没接（或 USB 线没插好）。";
+        }
+        ss << "\"}]";
+        return ss.str();
+    }
+
+    {
+        ss << "\"status\": \"degraded\", "
+           << "\"tracker_service\": \"" << tracker << "\", "
+           << "\"bridge_service\": \"" << bridge << "\", "
+           << "\"usb_enum\": " << (usb_ok ? "true" : "false") << ", "
+           << "\"verdict\": \"gimbal-tracker 服务在跑，但控制面 127.0.0.1:9101 在 80ms 内没有应答。"
+              "可能是还在预热摄像头、或进程卡住了。这不是'没接入'——服务在，只是控制通道暂时不通。\"}]";
+        return ss.str();
+    }
+}
+
+// -------------------------------------------------------------
+// 工具 9: 控制云台（追什么 / 怎么追）
+//
+// 设计原则和 control_service 一致：**工具返回只给事实，不下结论**。
+// 所有成功/失败都以"控制面回读到的值"为准，绝不按"我发了一条命令"报成功。
+// -------------------------------------------------------------
+static const char* kCoco80NamesAgent[] = {
+    "person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light",
+    "fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow",
+    "elephant","bear","zebra","giraffe","backpack","umbrella","handbag","tie","suitcase","frisbee",
+    "skis","snowboard","sports ball","kite","baseball bat","baseball glove","skateboard","surfboard",
+    "tennis racket","bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple",
+    "sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake","chair","couch",
+    "potted plant","bed","dining table","toilet","tv","laptop","mouse","remote","keyboard",
+    "cell phone","microwave","oven","toaster","sink","refrigerator","book","clock","vase",
+    "scissors","teddy bear","hair drier","toothbrush"
+};
+
+// 中文别名 → COCO 类名。只收演示里真会说的词，不做全量翻译：
+// 翻得越全，越容易把"外卖员"这种不在 80 类里的说法硬映射到 person，
+// 然后对用户撒谎说"我在追外卖员"。宁可明确拒掉。
+static std::string agent_class_alias(const std::string& cn) {
+    if (cn == "人" || cn == "行人" || cn == "人员" || cn == "人形") return "person";
+    if (cn == "车" || cn == "汽车" || cn == "轿车" || cn == "小汽车") return "car";
+    if (cn == "卡车" || cn == "货车")   return "truck";
+    if (cn == "公交" || cn == "公交车" || cn == "大巴") return "bus";
+    if (cn == "摩托" || cn == "摩托车") return "motorcycle";
+    if (cn == "自行车" || cn == "单车") return "bicycle";
+    if (cn == "手机")                   return "cell phone";
+    if (cn == "杯子" || cn == "水杯")   return "cup";
+    if (cn == "瓶子" || cn == "水瓶")   return "bottle";
+    if (cn == "椅子" || cn == "凳子")   return "chair";
+    if (cn == "狗" || cn == "小狗")     return "dog";
+    if (cn == "猫" || cn == "小猫")     return "cat";
+    return "";
+}
+
+std::string tool_control_gimbal(const std::string& action, const std::string& target) {
+    std::string a = action;
+    while (!a.empty() && (a.back() == '\n' || a.back() == ' ')) a.pop_back();
+    while (!a.empty() && (a.front() == '\n' || a.front() == ' ')) a.erase(a.begin());
+
+    // 控制面连不上 = 服务没起。**不要**在这里悄悄 systemctl start ——
+    // 起云台会独占摄像头（/dev/video83 与 9000 网关、8080 预览互斥），
+    // 静默顶掉别人正在跑的东西是本项目明令禁止的"悄悄改变状态"。
+    const std::string st = gimbal_ctl_query("GET STATUS");
+    if (st.empty() || st[0] != '{') {
+        return "[{\"success\": false, \"error\": \"gimbal_offline\", "
+               "\"note\": \"云台控制面 127.0.0.1:9101 连不上，说明 gimbal-tracker 服务没在跑。"
+               "要动云台得先启动它（先用 get_gimbal_status 看清是没插、没起、还是在跑但卡住）。\"}]";
+    }
+
+    if (action == "status") {
+        // 直接复用探针的完整字段
+        std::string p = gimbal_probe();
+        // gimbal_probe 已经把 status/pan/tilt/... 都给全了，这里补一个 success
+        size_t pos = p.find('{');
+        if (pos != std::string::npos) p.insert(pos + 1, "\"success\": true, ");
+        return p;
+    }
+
+    // 允许的动作：track（追某类） / hold（冻结） / home（回启动姿态） / point（指到某个角度）
+    if (a != "track" && a != "hold" && a != "home" && a != "point") {
+        return "[{\"success\": false, \"error\": \"invalid_action\", "
+               "\"note\": \"只接受 track / hold / home / point / status\"}]";
+    }
+
+    std::string cmd;
+    if (a == "hold") {
+        cmd = "SET MODE hold";
+    } else if (a == "home") {
+        cmd = "SET MODE home";
+    } else if (a == "track") {
+        std::string t = target;
+        while (!t.empty() && (t.back() == '\n' || t.back() == ' ')) t.pop_back();
+        while (!t.empty() && (t.front() == '\n' || t.front() == ' ')) t.erase(t.begin());
+        if (t.empty()) {
+            return "[{\"success\": false, \"error\": \"need_target\", "
+                   "\"note\": \"action=track 需要 target（COCO 80 类名）\"}]";
+        }
+        // 中文别名先翻一道；再交给控制面做权威校验
+        const std::string mapped = agent_class_alias(t);
+        if (!mapped.empty()) t = mapped;
+
+        const std::string r = gimbal_ctl_query("SET CLASS " + t);
+        if (r.rfind("OK", 0) != 0) {
+            // 控制面回 ERR 2 unknown_class：把这个事实原样告诉模型，
+            // 并给出**能力边界**（只认 COCO 80 类），否则它会换个说法继续试。
+            std::stringstream ss;
+            ss << "[{\"success\": false, \"error\": \"unknown_class\", "
+               << "\"requested\": \"" << t << "\", "
+               << "\"note\": \"云台只能追 COCO 80 类里的类别（检测器就输出这 80 类），"
+                  "不支持用自然语言描述目标（如'外卖员''穿红衣服的人'）。"
+                  "常用可选: person/car/bus/truck/motorcycle/bicycle/cell phone/cup/bottle/chair/dog/cat。"
+                  "要追人就说 person。\"}]";
+            return ss.str();
+        }
+        cmd = "SET MODE track";
+    } else if (a == "point") {
+        // point 的 target 形如 "10,-15"
+        float p = 0.f, t = 0.f;
+        std::string s = target;
+        for (auto& c : s) if (c == ',') c = ' ';
+        if (sscanf(s.c_str(), "%f %f", &p, &t) != 2) {
+            return "[{\"success\": false, \"error\": \"bad_angles\", "
+                   "\"note\": \"action=point 需要 target 形如 \\\"10,-15\\\"（pan,tilt 角度）\"}]";
+        }
+        if (p < -90.f || p > 90.f || t < -45.f || t > 45.f) {
+            return "[{\"success\": false, \"error\": \"out_of_range\", "
+                   "\"note\": \"pan 必须在 ±90，tilt 必须在 ±45（固件硬限位）\"}]";
+        }
+        char buf[64];
+        snprintf(buf, sizeof(buf), "SET ANGLES %.2f %.2f", p, t);
+        cmd = buf;
+    }
+
+    const std::string resp = gimbal_ctl_query(cmd);
+    if (resp.rfind("OK", 0) != 0) {
+        std::stringstream ss;
+        ss << "[{\"success\": false, \"error\": \"ctl_rejected\", "
+           << "\"sent\": \"" << cmd << "\", "
+           << "\"reply\": \"" << (resp.empty() ? "(no reply)" : resp.c_str()) << "\"}]";
+        return ss.str();
+    }
+
+    // ★ 写后回读：把控制面刚生效的状态再读一遍给模型看。
+    //   这和 control_led 的 readback 是同一个规矩 —— "命令发出去了"
+    //   和"状态真的变了"是两件事。
+    const std::string after = gimbal_ctl_query("GET STATUS");
+
+    std::stringstream ss;
+    ss << "[{\"success\": true, \"action\": \"" << a << "\", "
+       << "\"ctrled\": \"" << resp << "\", ";
+    if (!after.empty() && after[0] == '{') {
+        const std::string cls   = extract_json_field(after, "target_class_name");
+        const std::string mode  = extract_json_field(after, "mode");
+        const std::string pan   = extract_json_field(after, "pan");
+        const std::string tilt  = extract_json_field(after, "tilt");
+        const std::string hvt   = extract_json_field(after, "has_target");
+        ss << "\"readback\": {\"mode\": \"" << mode << "\", \"target_class\": \"" << cls
+           << "\", \"pan\": " << (pan.empty() ? "0" : pan.c_str())
+           << ", \"tilt\": " << (tilt.empty() ? "0" : tilt.c_str())
+           << ", \"has_target\": " << (hvt == "true" ? "true" : "false") << "}, ";
+    }
+    ss << "\"note\": \"命令已生效并回读确认。";
+    if (a == "track") {
+        ss << "现在开始追 " << target
+           << "；画面里暂时没有该类目标时云台会保持不动（不会乱转）。";
+    }
+    ss << "\"}]";
     return ss.str();
 }
 
@@ -1399,6 +1751,14 @@ bool dispatch_all_tool_calls(const std::string& model_output, std::string& combi
         };
         std::string param_name   = get_param("name", "");
         std::string param_action = get_param("action", "");
+        // control_gimbal 的两个参数（2026-12-09）：
+        //   action ∈ track/hold/home/point/status
+        //   target  在 track 时是类名，在 point 时是 "pan,tilt"
+        // 注意和 control_service 的 action 分开取名，别复用 —— 两个工具的
+        // 合法取值完全不同（service 的 start/stop vs gimbal 的 track/hold），
+        // 复用一个变量名迟早写错分支。
+        std::string param_action_str = get_param("action", "");
+        std::string param_target     = get_param("target", "");
 
         std::cout << "\n========================================================" << std::endl;
         std::cout << "⚙️  [Agent 决策] 触发物理硬件工具: " << tool_name << std::endl;
@@ -1430,7 +1790,13 @@ bool dispatch_all_tool_calls(const std::string& model_output, std::string& combi
                       << ", action = " << param_action << std::endl;
             // 硬拦越权：一轮里只允许启动一个服务。
             // 实测模型会把"打开看板"扩展成"看板 + 巡检守护"一起启动。
-            if (param_action == "start" && g_start_in_turn >= 1) {
+            // 另加一道（2026-12-09）：本轮在处理云台请求时，绝不许碰 control_service。
+            //   —— 2026-11-12 就是这条没拦，模型为了"启动舵机"去调了 voice，把 Agent 关了。
+            if (g_gimbal_in_turn) {
+                obs = "[{\"success\": false, \"error\": \"rejected_by_guard\", "
+                      "\"note\": \"本轮在处理云台/舵机请求，与板载服务无关，control_service 已被拒绝。"
+                      "云台只能用 control_gimbal 操作。\"}]";
+            } else if (param_action == "start" && g_start_in_turn >= 1) {
                 obs = "[{\"success\": false, \"error\": \"rejected_by_guard\", "
                       "\"note\": \"本轮已经启动过一个服务，拒绝连带启动其他服务。\""
                       "\"如果用户确实需要，请单独再下达一次指令。\"}]";
@@ -1439,6 +1805,12 @@ bool dispatch_all_tool_calls(const std::string& model_output, std::string& combi
                 g_service_in_turn = true;
                 obs = tool_control_service(param_name, param_action);
             }
+        } else if (tool_name == "get_gimbal_status") {
+            obs = gimbal_probe();
+        } else if (tool_name == "control_gimbal") {
+            std::cout << "   -> 设定参数: action = " << param_action_str
+                      << ", target = " << param_target << std::endl;
+            obs = tool_control_gimbal(param_action_str, param_target);
         } else {
             obs = "[{\"error\": \"Unknown tool requested: " + tool_name + "\"}]";
         }
@@ -1450,7 +1822,9 @@ bool dispatch_all_tool_calls(const std::string& model_output, std::string& combi
         if (tools_sig) {
             if (!tools_sig->empty()) *tools_sig += "|";
             *tools_sig += tool_name + ":" + (tool_name == "control_led" ? param_mode
-                                             : (tool_name == "get_patrol_events" ? param_tail : ""));
+                                             : (tool_name == "get_patrol_events" ? param_tail
+                                             : (tool_name == "control_gimbal"
+                                                    ? param_action_str + "/" + param_target : "")));
         }
 
         // 去掉前后方括号，提取对象内容以便合并
@@ -1516,22 +1890,224 @@ bool try_fast_path(const std::string& q, std::string& out) {
         return true;
     }
 
-    // ---- 0.7 舵机/云台：硬件未接入，必须直接答死，绝不能让模型去猜 ----
-    // 实测踩过（2026-11-12）：说"启动舵机跟随"，模型调了
-    // control_service(name="voice", action="start")，触发了"控制权交接"分支
-    // —— 它把自己的主循环 g_stop=1 关掉，然后报"8 秒后语音助手自动启动"。
-    // 一个"舵机"请求，结果是 Agent 自杀。根因是服务表里没有舵机，
-    // 模型只能从 5 个服务里挑一个最像的，挑中了 voice。
+    // ---- 0.7 舵机/云台：**现查，不许写死** ----
     //
-    // 正确处理：这里是**已知的物理缺失**（ESP32 未接、无 /dev/ttyUSB*），
-    // 属于确定性事实，代码答掉比让 20 亿参数模型猜靠谱得多。
-    // 将来硬件接上后，这里要改成真正的服务控制。
-    // 注意不要把裸 "跟随" 放进来：以后会有"车辆跟随"这类视觉功能，
-    // 用"舵机跟随/云台跟随"这种带主语的词组才准确。
-    if (has_any(q, {"舵机", "云台", "伺服", "gimbal", "舵机跟随", "云台跟随"})) {
-        out = "舵机云台还没接入，现在控制不了。"
-              "需要 ESP32-S3 通过 USB 连上板子（会出现 /dev/ttyUSB0），"
-              "再把云台预览程序编出来才行。";
+    // 历史（必须留着，这是本项目的招牌教训之一）：
+    //   2026-11-12 云台确实没接。当天实测说"启动舵机跟随"，模型调了
+    //   control_service(name="voice", action="start")，触发"控制权交接"分支
+    //   —— 它把自己的主循环 g_stop=1 关掉，报"8 秒后语音助手自动启动"。
+    //   一个"舵机"请求，结果是 Agent 自杀。当时的修法是把这条路**直接答死**：
+    //   代码里写一句"舵机云台还没接入"，并禁止为云台调任何 control_service。
+    //   那是对的止血。
+    //
+    // 但硬件 2026-11-17 就接上并跑通了，这句常量没人回来删。
+    // 2026-12-08 23:30 用户问云台，Agent 答"还没接入，需要 ESP32 通过 USB 连上"，
+    // 而那一刻 `gimbal-tracker` 已经 **active 1 小时 12 分**、桥接回 `S 4.1 -19.7`、
+    // USB 上明确枚举着 303a:1001。用户当场指出"实际上我已经接入了"。
+    //
+    // 修法不是"再写一句新的常量"，而是**每次现查三处真源**：
+    //   ① lsusb 里有没有 303a:1001（物理插没插）
+    //   ② systemctl is-active（服务起没起）
+    //   ③ 控制面 9101 有没有应答（活着、能控）
+    // 三者组合出 4 种状态，各自说不同的话。这样下次再换硬件/改部署，
+    // 也不用回来改这句话。
+    if (has_any(q, {"舵机", "云台", "伺服", "gimbal"})) {
+        const std::string probe = gimbal_probe();
+
+        // 控制动作（"追那辆车""回中""停住"）走确定性分支，**不走 LLM**。
+        //
+        // 为什么不交给 2B 模型（2026-12-09 回归实测）：
+        //   ① 慢：单轮 10~12 秒，而这是"一句话一个动作"的确定性指令；
+        //   ② 脏：多轮 REPL 里模型会被上文污染 —— 实测说"用云台追人"，
+        //      它先去调 get_led_status / get_patrol_status / control_led，
+        //      最后汇报变成了 LED 的内容（灯还被 guard 拒了）。
+        //   这和"打开看板"走快速通道是同一个判断：**意图明确的祈使句不该问模型**。
+        //   拿不准的一律 return false 交回 LLM（比如"看看画面里有什么，然后决定追谁"）。
+        const bool wants_action = has_any(q, {"追", "跟着", "锁定"});
+        const bool wants_home   = has_any(q, {"回中", "归位", "回正", "复位"});
+        const bool wants_hold   = has_any(q, {"停住", "冻结", "别动", "停下"});
+
+        if ((wants_action || wants_home || wants_hold) &&
+            probe.find("\"status\": \"alive\"") != std::string::npos) {
+
+            if (wants_home) {
+                const std::string r = gimbal_ctl_query("SET MODE home");
+                out = (r.rfind("OK", 0) == 0) ? "云台回启动姿态了。"
+                                              : "回中失败：" + r;
+                return true;
+            }
+            if (wants_hold) {
+                const std::string r = gimbal_ctl_query("SET MODE hold");
+                const std::string pan = extract_json_field(probe, "pan");
+                const std::string tilt = extract_json_field(probe, "tilt");
+                out = (r.rfind("OK", 0) == 0)
+                    ? ("云台停在当前位置了（pan " + pan + " 度、tilt " + tilt + " 度）。")
+                    : ("停住失败：" + r);
+                return true;
+            }
+
+            // 追某类。从原句里找类名；找不到就问一句，不要瞎猜成 person。
+            //
+            // ★ 为什么宁可反问也不默认 person：
+            //   实测"用云台追那个"这种句子，模型会自信地补成 person 并汇报成功。
+            //   用户说的是"那个"，指谁只有用户知道。猜错 = 云台去追了别人。
+            std::string cls;
+            if (has_any(q, {"人", "行人", "人员"}))                   cls = "person";
+            else if (has_any(q, {"车", "汽车", "轿车"}))              cls = "car";
+            else if (has_any(q, {"卡车", "货车"}))                    cls = "truck";
+            else if (has_any(q, {"公交", "大巴"}))                    cls = "bus";
+            else if (has_any(q, {"摩托"}))                            cls = "motorcycle";
+            else if (has_any(q, {"自行车", "单车"}))                  cls = "bicycle";
+            else if (has_any(q, {"手机"}))                            cls = "cell phone";
+            else if (has_any(q, {"杯子", "水杯"}))                    cls = "cup";
+            else if (has_any(q, {"瓶子", "水瓶"}))                    cls = "bottle";
+            else if (has_any(q, {"椅子", "凳子"}))                    cls = "chair";
+            else if (has_any(q, {"狗"}))                              cls = "dog";
+            else if (has_any(q, {"猫"}))                              cls = "cat";
+            else if (has_any(q, {"person", "car", "bus", "truck", "bicycle",
+                                 "motorcycle", "cup", "bottle", "chair"})) {
+                cls = has_any(q, {"person"})     ? "person"
+                    : has_any(q, {"truck"})      ? "truck"
+                    : has_any(q, {"bus"})        ? "bus"
+                    : has_any(q, {"bicycle"})    ? "bicycle"
+                    : has_any(q, {"motorcycle"}) ? "motorcycle"
+                    : has_any(q, {"bottle"})     ? "bottle"
+                    : has_any(q, {"chair"})      ? "chair"
+                    : has_any(q, {"cup"})        ? "cup" : "car";
+            }
+
+            if (cls.empty()) {
+                out = "要把云台转向谁？我只能按类别追，说\"追人\"或\"追车\"就行。";
+                return true;
+            }
+
+            const std::string r = gimbal_ctl_query("SET CLASS " + cls);
+            if (r.rfind("OK", 0) != 0) {
+                out = "云台不认这个类别（只支持 COCO 80 类，比如人、车、杯子）。";
+                return true;
+            }
+            const std::string mode_r = gimbal_ctl_query("SET MODE track");
+            if (mode_r.rfind("OK", 0) != 0) {
+                out = "类别设好了但切不到追踪模式：" + mode_r;
+                return true;
+            }
+
+            // 写后回读：用**设备自己的值**确认，不按"我发过命令"报成功。
+            const std::string after = gimbal_ctl_query("GET STATUS");
+            std::string name = cls;
+            if (cls == "person")     name = "人";
+            else if (cls == "car")   name = "车";
+            else if (cls == "truck") name = "卡车";
+            else if (cls == "bus")   name = "公交";
+            else if (cls == "bottle") name = "瓶子";
+            else if (cls == "cup")   name = "杯子";
+            else if (cls == "chair") name = "椅子";
+            else if (cls == "cell phone") name = "手机";
+
+            const std::string rb_cls = extract_json_field(after, "target_class_name");
+            const std::string hvt    = extract_json_field(after, "has_target");
+            if (rb_cls != cls) {
+                // 回读不一致：如实说，不许报成功
+                out = "命令发出去了，但回读到的类别是 " + rb_cls + "，不是 " + cls + "。没设成功。";
+                return true;
+            }
+            out = "好，云台现在追" + name + "。";
+            if (hvt != "true") out += "画面里暂时没有" + name + "，它会保持不动等目标进来。";
+            return true;
+        }
+
+        // 纯状态询问：直接读探针里的字段拼一句人话（0.05s，不用等 LLM）
+        std::string status = extract_json_field(probe, "status");
+        std::string verdict = extract_json_field(probe, "verdict");
+
+        // 问"接入了吗/接上了吗/在不在"—— 用户问的是**硬件在不在**，不是视角姿态。
+        // 2026-12-08 那句"舵机云台还没接入"就是问这个。答的时候必须先答
+        // "接没接"（是/否），再补一句现在在干什么，顺序反了等于没回答。
+        const bool asks_wired = has_any(q, {"接入", "接上", "连上", "装上", "接了",
+                                            "有没有装", "在不在", "能用吗", "可用吗"});
+        if (asks_wired) {
+            if (status == "alive") {
+                const std::string tsvc = extract_json_field(probe, "tracker_service");
+                const std::string bsvc = extract_json_field(probe, "bridge_service");
+                out = "接入了。ESP32-S3 在 USB 上枚举到了，控制面也通。";
+                // 服务状态如实说：控制面通 ≠ 服务是 systemd 托管的。
+                // 2026-12-09 实测就有"手动起的进程在跑、但 service 是 inactive"
+                // 这种组合 —— 那时说"tracker 服务在跑"是假话。
+                if (tsvc != "active")
+                    out += "（tracker 是手动进程，systemd 里是 " + tsvc + "）";
+                out += "现在 pan " + extract_json_field(probe, "pan") +
+                       " 度、tilt " + extract_json_field(probe, "tilt") + " 度，";
+                const std::string hvt = extract_json_field(probe, "has_target");
+                out += (hvt == "true")
+                     ? "正在追 " + extract_json_field(probe, "target_class") + "。"
+                     : "暂时没有可追的目标。";
+                (void)bsvc;
+                return true;
+            }
+            if (status == "degraded") {
+                out = "接入了，但服务状态不对：两个服务里至少一个在跑，控制面却没应答。"
+                      "需要看一眼是不是卡在摄像头预热。";
+                return true;
+            }
+            if (status == "stopped") {
+                // "接入了吗"问的是硬件在不在。硬件在、服务没起，也要先答"接入了"，
+                // 再补"但服务没起" —— 否则用户会以为要去重新插线。
+                const std::string usb = extract_json_field(probe, "usb_enum");
+                out = (usb == "true")
+                    ? "接入了。ESP32-S3 在 USB 上枚举到了，但 gimbal-tracker 服务没在跑，"
+                      "现在还不能控（板上服务不开机自启，得手动起）。"
+                    : "没接入。lsusb 里看不到 ESP32-S3（303a:1001），USB 没连上。";
+                return true;
+            }
+            out = "没接入。lsusb 里看不到 ESP32-S3（303a:1001），USB 没连上。";
+            return true;
+        }
+
+        if (status == "alive") {
+            const std::string cls  = extract_json_field(probe, "target_class");
+            const std::string pan  = extract_json_field(probe, "pan");
+            const std::string tilt = extract_json_field(probe, "tilt");
+            const std::string lock = extract_json_field(probe, "locked");
+            const std::string hvt  = extract_json_field(probe, "has_target");
+            const std::string fps  = extract_json_field(probe, "fps");
+            const std::string rej  = extract_json_field(probe, "rejected");
+            const std::string why  = extract_json_field(probe, "reject_reason");
+
+            if (hvt != "true") {
+                out = "云台在跑，pan " + pan + " 度、tilt " + tilt + " 度，";
+                if (rej != "0" && !why.empty() && why != "-") {
+                    // 目标被质量筛选拒掉，必须说出来 —— 否则用户以为"没检出"
+                    std::string why_zh = (why == "top_cut")   ? "头部出画（离镜头太近）"
+                                       : (why == "side_cut")  ? "左右出画"
+                                       : (why == "aspect")    ? "长宽比异常"
+                                       : why;
+                    out += "但画面里的人被质量筛选拒了（" + why_zh + "），所以没在追。";
+                } else {
+                    out += "画面里没有可追的" + cls + "目标，所以保持不动。";
+                }
+            } else if (lock == "true") {
+                out = "云台正在锁定" + cls + "，pan " + pan + " 度、tilt " + tilt + " 度。";
+            } else {
+                // SATURATED 必须单独说：云台在追但已经顶到软限位，
+                // 这时"正在追"是误导 —— 它其实追不动了，目标在视野外。
+                const std::string st = extract_json_field(probe, "state");
+                out = (st == "SATURATED")
+                    ? ("云台在追" + cls + "，但已经顶到限位（pan " + pan + " 度），"
+                       "目标跑出视野了。要么目标走太远，要么初始朝向不对。")
+                    : ("云台正在追" + cls + "，pan " + pan + " 度、tilt " + tilt + " 度。");
+            }
+            return true;
+        }
+        if (status == "degraded") {
+            out = "云台服务在跑，但控制面没应答（可能是还在预热摄像头）。";
+            return true;
+        }
+        if (status == "stopped") {
+            out = "ESP32 云台插着，但 tracker 和 bridge 两个服务没启动。";
+            return true;
+        }
+        // unplugged / 其它：用探针的 verdict（它已经是人话）
+        out = verdict.empty() ? "云台没有应答。" : verdict;
         return true;
     }
 
@@ -1623,7 +2199,9 @@ bool try_fast_path(const std::string& q, std::string& out) {
                                  : (name == "dashboard_cam") ? "摄像头看板"
                                  : (name == "gateway")       ? "推流网关"
                                  : (name == "preview")       ? "摄像头预览"
-                                 : (name == "patrol")        ? "巡检守护" : "语音助手";
+                                 : (name == "patrol")        ? "巡检守护"
+                                 : (name == "gimbal")        ? "云台"
+                                 : "语音助手";
 
             // 摄像头被占：这是最常见的失败，必须说清"谁占着 + 怎么解"
             if (err == "camera_busy") {
@@ -1741,27 +2319,16 @@ bool try_fast_path(const std::string& q, std::string& out) {
 void run_agent_turn(LLMHandle handle, RKLLMInferParam& infer, const std::string& user_query) {
     g_start_in_turn = 0;      // 每轮重置"已启动服务数"计数
 
-    // 快速通道：高频固定问题绕开 LLM（实测 10 s → 0.05 s）。
-    // 输出格式必须和 LLM 路径一致（用「终局汇报」标记），
-    // 否则 voice_gateway 的段落解析抓不到回答，会降级成"我听到你说…"。
-    {
-        std::string fast;
-        if (try_fast_path(user_query, fast)) {
-            std::cout << "⚡ [快速通道] 规则命中，跳过 LLM\n" << std::endl;
-            std::cout << "🤖 [Edge Agent 推进决策 / 终局汇报]:" << std::endl;
-            std::cout << "--------------------------------------------------------" << std::endl;
-            std::cout << fast << std::endl;
-            return;
-        }
-    }
-
-    // 按用户意图预判本轮是不是"服务类请求"，而不是等 control_service 被调用后再判断。
-    // 原因：实测模型会**先**调 control_led(heartbeat) **再**调 control_service ——
-    // 等第二个发生时灯已经被改了。所以必须在回合开始就封住灯控。
+    // ★ 这两个"本轮意图"标志必须在**任何 return 之前**赋值（2026-12-09 修）。
     //
-    // 2026-11-12 补 "预览/8080/摄像头"：实测问"把摄像头预览关掉"时，
-    // 模型第一反应是 control_led(off)（把"关掉"理解成关灯），
-    // 因为原列表里没有 preview 相关词，守卫没生效 → 灯被误关。
+    // 踩过的坑：原来 g_service_in_turn 的赋值在快速通道 return 之后。
+    // 而 2026-12-09 新增的云台分支会在 try_fast_path 里 return false（交给 LLM），
+    // 于是那一轮 g_service_in_turn 保留了**上一轮的旧值**（上一句"把灯设成心跳"
+    // 触发的 true）→ 这一轮说"用云台追人"，模型先去调 control_led 被拒，
+    // 汇报变成了 LED 的内容。回归第 21 条因此假通过（碰巧命中"追"字）。
+    //
+    // 教训：**"本轮状态"的初始化必须无条件执行**，不能写在某个分支后面。
+    // 凡是 g_xxx_in_turn 这类跨轮存活的标志，进来第一件事就是重算。
     g_service_in_turn =
         user_query.find("看板")     != std::string::npos ||
         user_query.find("网关")     != std::string::npos ||
@@ -1777,6 +2344,31 @@ void run_agent_turn(LLMHandle handle, RKLLMInferParam& infer, const std::string&
         user_query.find("实时画面") != std::string::npos ||
         user_query.find("舵机")     != std::string::npos ||
         user_query.find("云台")     != std::string::npos;
+
+    // 云台专属守卫（2026-12-09）：只要本轮话题里有舵机/云台，就禁止 control_service。
+    // 为什么单独一个标志而不是复用 g_service_in_turn：
+    //   两者语义相反 —— g_service_in_turn 是"正在做服务操作"（它用来封灯控），
+    //   g_gimbal_in_turn 是"正在做云台操作"（它用来封服务控制）。
+    //   合成一个变量会让"云台"这句话把灯也封掉，超出意图。
+    g_gimbal_in_turn =
+        user_query.find("舵机") != std::string::npos ||
+        user_query.find("云台") != std::string::npos ||
+        user_query.find("伺服") != std::string::npos ||
+        user_query.find("gimbal") != std::string::npos;
+
+    // 快速通道：高频固定问题绕开 LLM（实测 10 s → 0.05 s）。
+    // 输出格式必须和 LLM 路径一致（用「终局汇报」标记），
+    // 否则 voice_gateway 的段落解析抓不到回答，会降级成"我听到你说…"。
+    {
+        std::string fast;
+        if (try_fast_path(user_query, fast)) {
+            std::cout << "⚡ [快速通道] 规则命中，跳过 LLM\n" << std::endl;
+            std::cout << "🤖 [Edge Agent 推进决策 / 终局汇报]:" << std::endl;
+            std::cout << "--------------------------------------------------------" << std::endl;
+            std::cout << fast << std::endl;
+            return;
+        }
+    }
 
     std::cout << "\n========================================================" << std::endl;
     std::cout << "👤 [User]: " << user_query << std::endl;
@@ -1930,10 +2522,20 @@ int main(int argc, char** argv) {
         "摄像头检测/摄像头看板/用摄像头跑 → dashboard_cam（摄像头模式，有真 3D 框）；"
         "推流/网关/9000 → gateway；巡检守护 → patrol；语音助手/你自己 → voice；"
         "预览/8080/摄像头预览 → preview。\n"
-        "- 【舵机/云台不会执行】舵机云台硬件尚未接入。用户提到舵机/云台时，"
-        "直接回答\"舵机云台还没接入，需要等 ESP32 接上 USB 后才能用\"，"
-        "**绝对不要调用任何 control_service** —— 实测曾有把\"舵机\"误当成 voice 服务"
-        "从而把 Agent 自己关掉的严重事故。\n"
+        "- 【舵机/云台·已接入，可以用】云台是 2 轴 ESP32-S3 + DS3120，通过 USB CDC 直连板子，"
+        "由 gimbal-tracker（含 9101 控制面）和 gimbal-bridge 两个服务驱动。\n"
+        "  查状态：get_gimbal_status（返回 alive/degraded/stopped/unplugged 四态 + pan/tilt/目标类别）。\n"
+        "  操作：control_gimbal(action, target)。action 只能是：\n"
+        "    track  —— 追某一类，target 填 **COCO 80 类名**（person/car/bus/truck/motorcycle/bicycle/"
+        "cell phone/cup/bottle/chair/dog/cat）；中文说法会自动映射（人→person、车→car）。\n"
+        "    hold   —— 冻结在当前位置；home —— 回启动姿态；\n"
+        "    point  —— 指到指定角度，target 形如 \"10,-15\"（pan,tilt，单位度，pan±90 tilt±45）；\n"
+        "    status —— 等价 get_gimbal_status。\n"
+        "  ★ 能力边界必须如实说：只认 COCO 80 类，**不支持**'追那个穿红衣服的''追外卖员'这类"
+        "自然语言描述。遇到这种请求，明确告诉用户只能按类别追，并给出最接近的一类（通常 person）。\n"
+        "  ★ 绝对不要为云台调 control_service —— 实测曾把'云台'误当成 voice 服务，把 Agent 自己关掉。"
+        "云台只能用 control_gimbal。\n"
+        "  ★ 用户只是问'云台怎么样/现在在追什么'时，只调 get_gimbal_status，不要顺手 hold/home。\n"
         "- 【失败必须如实说·最高优先级】工具返回 `success:false` 或带 `error` 字段时，"
         "必须明确告诉用户「操作失败」并转述原因，**绝对不能说成已经完成**。"
         "实测出现过把 `rejected_by_guard` 说成「LED 已关闭」的情况——工具明明拒绝了，"
@@ -2104,8 +2706,8 @@ int main(int argc, char** argv) {
             "properties": {
               "name": {
                 "type": "string",
-                "enum": ["dashboard", "dashboard_cam", "gateway", "preview", "patrol", "voice"],
-                "description": "服务名: dashboard(看板-视频mp4:8090) / dashboard_cam(看板-摄像头:8090) / gateway(推流:9000) / preview(摄像头预览:8080) / patrol(巡检守护) / voice(语音网关, 即我自己)"
+                "enum": ["dashboard", "dashboard_cam", "gateway", "preview", "patrol", "voice", "gimbal"],
+                "description": "服务名: dashboard(看板-视频mp4:8090) / dashboard_cam(看板-摄像头:8090) / gateway(推流:9000) / preview(摄像头预览:8080) / patrol(巡检守护) / voice(语音网关, 即我自己) / gimbal(云台追踪:9101控制面, 独占摄像头)"
               },
               "action": {
                 "type": "string",
@@ -2114,6 +2716,39 @@ int main(int argc, char** argv) {
               }
             },
             "required": ["name", "action"]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "get_gimbal_status",
+          "description": "查询 2 轴舵机云台的当前状态。返回 status(alive/degraded/stopped/unplugged)、pan/tilt 实际角度、当前追的类别(target_class)、是否锁定(locked/has_target)、本帧检出数(det_count)、被质量筛选拒掉的框数(rejected)及原因(reject_reason)、已下发指令数、错误数、帧率与 NPU 耗时。注意: rejected>0 且 has_target=false 时说明画面里有人/目标但几何条件不满足(如离镜头太近导致头部出画), 这跟'没检出'是两件事",
+          "parameters": {
+            "type": "object",
+            "properties": {}
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "control_gimbal",
+          "description": "控制 2 轴舵机云台。action=track 让云台追某一类(需 target); action=hold 冻结; action=home 回启动姿态; action=point 指到指定角度(需 target, 形如 '10,-15'); action=status 等价 get_gimbal_status。只能追 COCO 80 类里的类别, 不支持自然语言描述的目标(如'外卖员''穿红衣服的人')",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["track", "hold", "home", "point", "status"],
+                "description": "track 追目标 / hold 冻结 / home 回启动姿态 / point 指角度 / status 查状态"
+              },
+              "target": {
+                "type": "string",
+                "description": "action=track 时填 COCO 80 类名: person / car / bus / truck / motorcycle / bicycle / cell phone / cup / bottle / chair / dog / cat。action=point 时填 'pan,tilt' 形如 '10,-15'。其他 action 可留空"
+              }
+            },
+            "required": ["action"]
           }
         }
       }

@@ -68,7 +68,7 @@
 |---|---|
 | 模型 | Qwen3.5-2B W8A8，`rkllm-runtime 1.3.1`，占 3 核 NPU 中全部 3 核 + 2.0 GB IOMMU |
 | 循环 | ReAct 式：思考 → 选工具 → 执行 → 回填观测 → 再思考，最多 5 轮 |
-| 工具 | 7 个：温度/NPU 负载、LED 状态、LED 控制、视觉遥测、巡检事件、巡检运行态、服务启停（详见 [`tech_notes/AGENT_TOOLS.md`](tech_notes/AGENT_TOOLS.md)） |
+| 工具 | **9 个**：温度/NPU 负载、LED 状态、LED 控制、视觉遥测、巡检事件、巡检运行态、服务启停、**云台状态**、**云台控制**（详见 [`tech_notes/AGENT_TOOLS.md`](tech_notes/AGENT_TOOLS.md)） |
 | 关键约束 | 工具返回**只给事实不给结论**；阈值等运行态必须外化成可查询快照 |
 | 实测 | 首轮预热后 **1 s**、后续每轮 **9~10 s**；工具轮数从 5 降到 1（prompt 分层约束） |
 | 专题 | `tech_notes/AGENT_MULTISTEP_DEMO.md`、`tech_notes/PATROL_DAEMON_DESIGN.md` |
@@ -112,7 +112,10 @@
 | 8088 | Agent RPC 控制面 | `edgevision_agent_server` | 手动 |
 | 8090 | 车辆实时检测看板 | **`edgevision-dashboard.service`**（systemd） | ✅ 自启，**可由 Agent 经 `control_service` 启停** |
 | 9000 | TCP 推流网关（248 B 定长帧） | `edgevision.service`（systemd） | ✅ 自启 |
+| 9100 | 云台 USB 桥接（本机 loopback） | `gimbal-bridge.service`（systemd） | 手动 `systemctl start` |
+| **9101** | **云台控制面**（本机 loopback，**Agent 用这个**） | `gimbal-tracker.service` 内独立线程 | 随 tracker |
 | — | 巡检守护（快层） | `edgevision-patrol.service` | ✅ 自启 |
+| — | 云台追踪（2 轴舵机 + NPU 检测 + :8080 预览 + :9000 推流） | `gimbal-tracker.service` | 手动，**与 gateway/preview/dashboard_cam 抢摄像头** |
 | — | 语音编排网关 | `voice_gateway` + `tts_daemon` | 手动（systemd 单元已 enable 未切换） |
 | — | Agent（慢层） | `rkllm_embodied_agent` | 随 voice_gateway 或手动 |
 

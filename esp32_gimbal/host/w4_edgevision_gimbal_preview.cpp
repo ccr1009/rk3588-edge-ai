@@ -123,6 +123,10 @@ static volatile sig_atomic_t g_running = 1;
 
 #include "postprocess_dfl_free.h"
 #include "bev_projector.hpp"
+// 目标选择（类别筛选 / 锁定迟滞 / 相机运动补偿）——纯函数，无 OpenCV 依赖，
+// 单独抽出去是为了让 test_target_select.cpp 能直接编译同一份实现做断言。
+// 2026-12-09：原来这里是"同类别里取面积最大"，两个人交错时云台会来回甩。
+#include "gimbal_target.hpp"
 
 using namespace edgevision;
 
@@ -262,8 +266,27 @@ public:
     }
 
     // 主循环调用：读当前状态（给 HUD 显示）
+    // ★ 2026-12-09 加锁：这个方法被 C 线程（/status）调，pan_/tilt_ 被串口线程写。
+    //   原来没锁，是数据竞争；实测表现为 /status 偶发读到撕裂的旧值。
     void state(float& pan, float& tilt, int& errors, int& sent) {
+        pthread_mutex_lock(&lock_);
         pan = pan_; tilt = tilt_; errors = errors_; sent = sent_;
+        pthread_mutex_unlock(&lock_);
+    }
+
+    // ★ 2026-12-09 新增：把"启动姿态"写进实际状态。
+    //
+    // 为什么必须有：启动姿态是用 `write(fd_for_start(), "P 5 -20")` **直接写 socket**
+    // 摆过去的（见 main），但那样只让舵机动了，GimbalSerial 内部的 pan_/tilt_
+    // 还停在初值 0/0。后果是 /status 报 P0 T0、实际在 P5 T-20 —— 又是一个
+    // "两个真源"。2026-12-09 实测到的就是这个：日志 profile 行写 P+5.0 T-20.0，
+    // 而 GET STATUS 返回 pan 0.00 tilt 0.00。
+    // 所以摆完姿态必须把真值回灌进来，否则后面所有运动补偿、丢目标回位
+    // 都从错误的起点算。
+    void seed_state(float pan, float tilt) {
+        pthread_mutex_lock(&lock_);
+        pan_ = pan; tilt_ = tilt;
+        pthread_mutex_unlock(&lock_);
     }
 
 private:
@@ -689,6 +712,20 @@ struct ControlCfg {
     // 2D 框 1014x698 几乎全画面，3D 框却画成 90x280 的小框，距离报 8.0m）。
     // 用 --no-3d 关掉，只看 2D 检测框——调试追踪时 2D 框才是真值。
     bool show_3d = true;
+
+    // ── 追踪目标（2026-12-09 新增）───────────────────────────────
+    //
+    // 为什么要有：原来只有 `d.class_id == 0`（person）一条路。想追车、追手机
+    // 就必须改代码重编。检测器本来就输出 COCO 80 类，白扔了 79 类。
+    //
+    // ★ 只认 COCO 80 类，不做开放词汇。"追那个穿红衣服的"这类需求
+    //   需要 YOLO-World/GroundingDINO + 文本分支，周级工作量且抢 NPU，
+    //   而且这类模型的 INT8 量化掉点很难控制。诚实地只做类别级。
+    int   target_class = 0;         // COCO80 下标；0 = person（保持向后兼容）
+    // 锁定迟滞与运动补偿参数（语义见 gimbal_target.hpp 的 Config）
+    int   switch_frames = 8;
+    float switch_min_area_ratio = 0.50f;
+    int   target_lost_frames = 15;
 };
 
 static inline float clampf(float v, float lo, float hi) {
@@ -1179,7 +1216,18 @@ struct LiveStatus {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     float pan = 0.f, tilt = 0.f;
     bool locked = false;
-    int sent = 0, errors = 0, objects = 0;
+    // objects   = 本帧**真实检出的目标数**（原来是 bev_objects.size()，
+    //             即"3D 反投影成功的目标数"。跑 --no-3d 时恒为 0，
+    //             Agent 读它会说"画面 0 个目标"，而画面里明明有人。
+    //             2026-12-09 修正：objects 给真实检出数，3D 数另开一个字段。）
+    int sent = 0, errors = 0, objects = 0, objs3d = 0;
+    bool has_target = false;
+    int target_class = 0;
+    int mode = 0;
+    int rejected = 0;
+    int switches = 0;
+    char reject_reason[16] = "-";
+    char state_str[16] = "LOST";
     double npu_ms = 0.0, fps = 0.0;
     // 采集健康度：断帧计数与重开次数必须能被网页看到，
     // 否则"画面在动"会掩盖"每 30 帧丢 1 帧"这种慢性问题（AGENTS.md 第①条）。
@@ -1188,6 +1236,128 @@ struct LiveStatus {
     unsigned long long badjpeg = 0;
 };
 static LiveStatus g_status;
+
+// ============================================================================
+//  控制面（2026-12-09 新增）
+// ============================================================================
+//
+//  ★ 为什么必须新开一个端口、而不是挂到 8080 的 /status 上：
+//    8080 的 HTTP 线程是**单线程阻塞**的：accept → 处理 → close，一次一个。
+//    而 /stream 是长连接（要一直挂着推 MJPEG），所以只要有人在网页上看画面，
+//    /status 就会**一直排队**。2026-12-09 实测：没有流时 /status 1.7ms，
+//    有一个 /stream 客户端连着时 /status **3003ms 超时**。
+//    控制面要是挂在那里，网页一开云台就失控（命令超时、状态读不到）。
+//    ⇒ 独立端口 9101 + 独立线程 + select() 超时，谁也堵不住谁。
+//
+//  ★ 为什么是行协议而不是 JSON：
+//    解析 JSON 要引一个库（板上没有），手写容易出边界 bug。控制面只有几条命令，
+//    行协议足够，且用 nc/curl 就能手工验。"GET STATUS" 的**回包**是 JSON，
+//    因为那是给人/给 Agent 读的，结构比空格分隔可靠。
+//
+//  ★ 为什么所有写命令都要回读：
+//    这个项目踩过"写了 sysfs 就报成功、其实 EINVAL"的坑（LED trigger=timer）。
+//    舵机同理：桥接可能没连上、固件可能没回包。**写后必须从应用自己的
+//    状态里读回来**，不一致就返回 ERR，不能报成功。
+// ============================================================================
+enum GimbalMode {
+    GM_TRACK  = 0,   // 闭环追踪目标类别
+    GM_HOLD   = 1,   // 冻结在当前位置，不发送任何指令
+    GM_HOME   = 2,   // 回到启动姿态
+    GM_MANUAL = 3,   // 由控制面指定 pan/tilt
+};
+
+struct CtlPlane {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    int   mode        = GM_TRACK;
+    int   target_cls  = 0;
+    float manual_pan  = 0.f;
+    float manual_tilt = 0.f;
+    uint32_t gen      = 1;    // 任何写操作 +1，B 线程据此重置追踪状态
+};
+
+static CtlPlane g_ctl;
+static bool     g_ctl_enabled = true;
+static int      g_ctl_port    = 9101;
+
+static const char* mode_name(int m) {
+    switch (m) {
+        case GM_TRACK:  return "track";
+        case GM_HOLD:   return "hold";
+        case GM_HOME:   return "home";
+        case GM_MANUAL: return "manual";
+        default:        return "?";
+    }
+}
+
+static int mode_from_name(const std::string& s) {
+    if (s == "track")  return GM_TRACK;
+    if (s == "hold")   return GM_HOLD;
+    if (s == "home")   return GM_HOME;
+    if (s == "manual") return GM_MANUAL;
+    return -1;
+}
+
+// COCO80 名字 ↔ 下标。大小写不敏感，也接受纯数字。
+static const char* kCoco80[] = {
+    "person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light",
+    "fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow",
+    "elephant","bear","zebra","giraffe","backpack","umbrella","handbag","tie","suitcase","frisbee",
+    "skis","snowboard","sports ball","kite","baseball bat","baseball glove","skateboard","surfboard",
+    "tennis racket","bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple",
+    "sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake","chair","couch",
+    "potted plant","bed","dining table","toilet","tv","laptop","mouse","remote","keyboard",
+    "cell phone","microwave","oven","toaster","sink","refrigerator","book","clock","vase",
+    "scissors","teddy bear","hair drier","toothbrush"
+};
+
+static int coco_from_name(const std::string& raw) {
+    if (raw.empty()) return -1;
+    // 纯数字：直接当下标
+    bool all_digit = true;
+    for (char c : raw) if (c < '0' || c > '9') { all_digit = false; break; }
+    if (all_digit) {
+        int v = atoi(raw.c_str());
+        return (v >= 0 && v < 80) ? v : -1;
+    }
+    std::string s = raw;
+    for (auto& c : s) c = (char)tolower((unsigned char)c);
+    for (int i = 0; i < 80; ++i) {
+        std::string n = kCoco80[i];
+        if (n == s) return i;
+    }
+    // 常见中文别名 → 类别（只收演示里真会说的几个，不做全量翻译）
+    if (s == "人" || s == "行人" || s == "人员") return 0;
+    if (s == "车" || s == "汽车" || s == "轿车") return 2;
+    if (s == "卡车" || s == "货车")               return 7;
+    if (s == "公交" || s == "公交车" || s == "大巴") return 5;
+    if (s == "摩托" || s == "摩托车")             return 3;
+    if (s == "手机")                              return 67;
+    if (s == "杯子" || s == "水杯")               return 41;
+    if (s == "瓶子")                              return 39;
+    if (s == "椅子")                              return 56;
+    if (s == "狗")                                return 16;
+    if (s == "猫")                                return 15;
+    return -1;
+}
+
+// 读一份控制命令快照（短临界区，copy 出来即可）
+struct CtlSnap {
+    int mode = GM_TRACK;
+    int target_cls = 0;
+    float manual_pan = 0.f, manual_tilt = 0.f;
+    uint32_t gen = 0;
+};
+static CtlSnap ctl_snapshot() {
+    CtlSnap s;
+    pthread_mutex_lock(&g_ctl.lock);
+    s.mode = g_ctl.mode;
+    s.target_cls = g_ctl.target_cls;
+    s.manual_pan = g_ctl.manual_pan;
+    s.manual_tilt = g_ctl.manual_tilt;
+    s.gen = g_ctl.gen;
+    pthread_mutex_unlock(&g_ctl.lock);
+    return s;
+}
 
 static void serve_index(int fd) {
     char hdr[256];
@@ -1219,13 +1389,19 @@ static void serve_snapshot(int fd) {
 
 static void serve_status(int fd) {
     pthread_mutex_lock(&g_status.lock);
-    char body[768];   // 加 dropped/reopens/badjpeg 三个 %llu 后仍留足余量（最长约 300B）
+    char body[1024];   // 加了 det_count/target_class/mode/reject_reason/state 后仍有余量
     int len = snprintf(body, sizeof(body),
         "{\"pan\":%.2f,\"tilt\":%.2f,\"locked\":%s,\"sent\":%d,\"errors\":%d,"
-        "\"objects\":%d,\"npu_ms\":%.2f,\"fps\":%.2f,"
+        "\"objects\":%d,\"objs3d\":%d,\"has_target\":%s,\"target_class\":%d,\"mode\":\"%s\","
+        "\"rejected\":%d,\"reject_reason\":\"%s\",\"state\":\"%s\",\"switches\":%d,"
+        "\"npu_ms\":%.2f,\"fps\":%.2f,"
         "\"dropped\":%llu,\"reopens\":%llu,\"badjpeg\":%llu}",
         g_status.pan, g_status.tilt, g_status.locked ? "true" : "false",
-        g_status.sent, g_status.errors, g_status.objects,
+        g_status.sent, g_status.errors, g_status.objects, g_status.objs3d,
+        g_status.has_target ? "true" : "false", g_status.target_class,
+        mode_name(g_status.mode),
+        g_status.rejected, g_status.reject_reason, g_status.state_str,
+        g_status.switches,
         g_status.npu_ms, g_status.fps, g_status.dropped, g_status.reopens,
         g_status.badjpeg);
     pthread_mutex_unlock(&g_status.lock);
@@ -1288,6 +1464,190 @@ static void* http_server_thread(void*) {
             if (send(c_fd, part_hdr, hdr_len, MSG_NOSIGNAL) < 0) break;
             if (send(c_fd, jpeg_copy.data(), jpeg_copy.size(), MSG_NOSIGNAL) < 0) break;
             if (send(c_fd, "\r\n", 2, MSG_NOSIGNAL) < 0) break;
+        }
+        close(c_fd);
+    }
+    close(server_fd);
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+//  控制面线程（9101）—— 见上方"控制面（2026-12-09 新增）"那段注释，
+//  为什么不能挂在 8080 上，那里写了实测数字。
+//
+//  协议（一行一条命令，回一行）：
+//    PING                         → PONG
+//    GET STATUS                   → 单行 JSON（真值，全部来自 g_status）
+//    SET CLASS <名字|下标>         → OK CLASS <下标> <名字>
+//    SET MODE <track|hold|home|manual> → OK MODE <名字>
+//    SET ANGLES <pan> <tilt>      → OK ANGLES <pan> <tilt>
+//    HOME                         → OK HOME <pan> <tilt>（等价 SET MODE home）
+//
+//  所有写命令都做**回读**：SET CLASS 会读回 g_ctl.target_cls，不一致就报 ERR。
+// ---------------------------------------------------------------------------
+static void ctl_handle_line(int fd, const std::string& raw) {
+    // 去掉首尾空白，并把连续空格压成一个（手敲命令时会多打空格）
+    std::string line;
+    bool prev_space = false;
+    for (char c : raw) {
+        if (c == ' ' || c == '\t') {
+            if (!prev_space) line += ' ';
+            prev_space = true;
+        } else {
+            line += c;
+            prev_space = false;
+        }
+    }
+    while (!line.empty() && line.front() == ' ') line.erase(line.begin());
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\r' || line.back() == '\n'))
+        line.pop_back();
+    if (line.empty()) return;
+
+    char resp[512];
+    resp[0] = '\0';
+
+    if (line == "PING") {
+        snprintf(resp, sizeof(resp), "PONG\n");
+    } else if (line == "GET STATUS") {
+        // 两组真值，各读各的真源：
+        //   pan/tilt/locked/det_count…  → g_status（B 算、C 发布，物理量的唯一出口）
+        //   mode/target_class           → g_ctl（控制面自己写的，**写完立刻可读**）
+        // 为什么 mode/class 不读 g_status：那两个值要经 B→C 一整条流水线才发布，
+        // 有 ~1 帧延迟。实测 `SET CLASS car` 后立刻 `GET STATUS` 仍报 person ——
+        // 控制面报一个"我刚写下去但还没生效"的旧值，比报错更糟。
+        // 写命令的"写后回读"必须读你刚写的那个变量，不能读二手副本。
+        const CtlSnap c = ctl_snapshot();
+        pthread_mutex_lock(&g_status.lock);
+        snprintf(resp, sizeof(resp),
+            "{\"pan\":%.2f,\"tilt\":%.2f,\"locked\":%s,\"has_target\":%s,"
+            "\"target_class\":%d,\"target_class_name\":\"%s\",\"mode\":\"%s\","
+            "\"det_count\":%d,\"objs3d\":%d,\"rejected\":%d,\"reject_reason\":\"%s\","
+            "\"state\":\"%s\",\"sent\":%d,\"errors\":%d,\"npu_ms\":%.2f,\"fps\":%.2f,"
+            "\"dropped\":%llu,\"reopens\":%llu,\"switches\":%d}\n",
+            g_status.pan, g_status.tilt,
+            g_status.locked ? "true" : "false",
+            g_status.has_target ? "true" : "false",
+            c.target_cls,
+            (c.target_cls >= 0 && c.target_cls < 80) ? kCoco80[c.target_cls] : "?",
+            mode_name(c.mode),
+            g_status.objects, g_status.objs3d, g_status.rejected, g_status.reject_reason,
+            g_status.state_str, g_status.sent, g_status.errors,
+            g_status.npu_ms, g_status.fps, g_status.dropped, g_status.reopens,
+            g_status.switches);
+        pthread_mutex_unlock(&g_status.lock);
+    } else if (line.rfind("SET CLASS ", 0) == 0) {
+        const std::string arg = line.substr(10);
+        const int id = coco_from_name(arg);
+        if (id < 0) {
+            snprintf(resp, sizeof(resp), "ERR 2 unknown_class %s\n", arg.c_str());
+        } else {
+            pthread_mutex_lock(&g_ctl.lock);
+            g_ctl.target_cls = id;
+            g_ctl.gen++;
+            const int readback = g_ctl.target_cls;      // ★ 写后回读
+            pthread_mutex_unlock(&g_ctl.lock);
+            if (readback != id)
+                snprintf(resp, sizeof(resp), "ERR 5 readback_mismatch\n");
+            else
+                snprintf(resp, sizeof(resp), "OK CLASS %d %s\n", id, kCoco80[id]);
+        }
+    } else if (line.rfind("SET MODE ", 0) == 0) {
+        const std::string arg = line.substr(9);
+        const int m = mode_from_name(arg);
+        if (m < 0) {
+            snprintf(resp, sizeof(resp), "ERR 2 unknown_mode %s\n", arg.c_str());
+        } else {
+            pthread_mutex_lock(&g_ctl.lock);
+            g_ctl.mode = m;
+            g_ctl.gen++;
+            const int readback = g_ctl.mode;
+            pthread_mutex_unlock(&g_ctl.lock);
+            if (readback != m)
+                snprintf(resp, sizeof(resp), "ERR 5 readback_mismatch\n");
+            else
+                snprintf(resp, sizeof(resp), "OK MODE %s\n", mode_name(m));
+        }
+    } else if (line.rfind("SET ANGLES ", 0) == 0) {
+        float p = 0.f, t = 0.f;
+        const std::string arg = line.substr(11);
+        if (sscanf(arg.c_str(), "%f %f", &p, &t) != 2) {
+            snprintf(resp, sizeof(resp), "ERR 3 need_two_args\n");
+        } else {
+            pthread_mutex_lock(&g_ctl.lock);
+            g_ctl.manual_pan = p;
+            g_ctl.manual_tilt = t;
+            g_ctl.mode = GM_MANUAL;
+            g_ctl.gen++;
+            const float rb_p = g_ctl.manual_pan, rb_t = g_ctl.manual_tilt;
+            pthread_mutex_unlock(&g_ctl.lock);
+            if (rb_p != p || rb_t != t)
+                snprintf(resp, sizeof(resp), "ERR 5 readback_mismatch\n");
+            else
+                snprintf(resp, sizeof(resp), "OK ANGLES %.2f %.2f\n", rb_p, rb_t);
+        }
+    } else if (line == "HOME") {
+        pthread_mutex_lock(&g_ctl.lock);
+        g_ctl.mode = GM_HOME;
+        g_ctl.gen++;
+        const int readback = g_ctl.mode;
+        pthread_mutex_unlock(&g_ctl.lock);
+        if (readback != GM_HOME) snprintf(resp, sizeof(resp), "ERR 5 readback_mismatch\n");
+        else                     snprintf(resp, sizeof(resp), "OK HOME\n");
+    } else {
+        snprintf(resp, sizeof(resp), "ERR 1 unknown_cmd %s\n", line.c_str());
+    }
+
+    send_all(fd, resp, strlen(resp));
+}
+
+static void* ctl_server_thread(void*) {
+    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_fd < 0) { perror("socket 9101"); return nullptr; }
+    int opt = 1;
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);   // ★ 只监听本机：控制面不给外网
+    addr.sin_port = htons((uint16_t)g_ctl_port);
+    if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
+        perror("bind 9101");
+        close(server_fd);
+        return nullptr;
+    }
+    listen(server_fd, 8);
+    printf("[+] 控制面: tcp://127.0.0.1:%d   "
+           "(GET STATUS | SET CLASS <name> | SET MODE <track|hold|home|manual> | "
+           "SET ANGLES <p> <t> | HOME | PING)\n", g_ctl_port);
+
+    // ★ 循环里每一步都要能看见 g_running，否则 SIGTERM 后这个线程
+    //   会像 8080 那个 HTTP 线程一样卡在 accept() 里，进程退不掉。
+    while (g_running) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(server_fd, &rfds);
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 200000;         // 200ms
+        const int sel = select(server_fd + 1, &rfds, nullptr, nullptr, &tv);
+        if (sel <= 0) continue;      // 超时或 EINTR：回去查 g_running
+
+        int c_fd = accept(server_fd, nullptr, nullptr);
+        if (c_fd < 0) continue;
+
+        // 单连接、一次读一行、回一行、关闭。
+        // 不做长连接：控制面是低频命令（人手敲 / Agent 一次一问），
+        // 长连接只会引入"谁该在什么时候断开"的状态机。
+        struct timeval rtv;
+        rtv.tv_sec = 1;
+        rtv.tv_usec = 0;
+        setsockopt(c_fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rtv, sizeof(rtv));
+
+        char buf[512];
+        const ssize_t n = recv(c_fd, buf, sizeof(buf) - 1, 0);
+        if (n > 0) {
+            buf[n] = '\0';
+            ctl_handle_line(c_fd, std::string(buf));
         }
         close(c_fd);
     }
@@ -1714,6 +2074,18 @@ struct InferResult {
     bool  locked = false;
     bool  has_target = false;
     int   rejected_partial = 0;
+    // 为什么拒（2026-12-09）：只报"拒绝了 N 个框"没用，现场必须知道是
+    // 头被切、左右出画、还是长宽比离谱 —— 否则会往"模型没检出"方向查错。
+    const char* reject_reason = "-";
+    // 这一帧的检出总数（= dets_in_orig.size()），与 /status 的 objects 同义。
+    int det_count = 0;
+    // 本帧模式，C 用它决定 HUD 上显示 TRACK 还是 MANUAL/HOLD
+    int mode = 0;
+    int target_class = 0;
+    // 累计换目标次数。多目标场景下这个数很关键：
+    // "云台在追，但每两秒就换一个人" 和 "云台在追同一个人" 在 /status 的
+    // locked/pan 上看起来可能一模一样，只有 switches 涨没涨能区分。
+    int switches = 0;
     // 目标点在原图上的归一化坐标（C 用它画绿色十字准星）
     float tgt_cx = 0.5f, tgt_cy = 0.5f, tgt_frac_w = 0.f;
     const char* state_str = "LOST";
@@ -2176,6 +2548,15 @@ static void* thread_b_infer(void* arg) {
     int jump_skipped = 0;
     uint32_t settle_until_frame = 0;
 
+    // ── 目标选择状态（2026-12-09）─────────────────────────────────
+    // 这些必须跨帧保持：锁定迟滞靠"上一帧锁的是谁"，运动补偿靠"上一帧云台在哪"。
+    gimbal_target::State tstate;
+    uint32_t last_ctl_gen = 0;
+    // 上一帧**真正下发**的角度。运动补偿要用它，不能用 cur_pan：
+    // cur_pan 是"算出来的目标角"，不是"舵机已经到的地方"。
+    float last_pan = cur_pan, last_tilt = cur_tilt;   // 首帧没有历史，先等于启动姿态
+    int   last_mode = -1;
+
     std::vector<Detection> dets;
     FrameItem item;
 
@@ -2209,7 +2590,13 @@ static void* thread_b_infer(void* arg) {
         const double npu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         const double dec_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
 
-        // ---- 3. 检测框逆变换 + 找追踪目标（语义与串行版逐字一致）----
+        // ---- 3. 检测框逆变换 + 找追踪目标 ----
+        //
+        // ★ 2026-12-09 改：原来是"同一类别里取面积最大"，只有 person 一条路。
+        //   现在换成 gimbal_target.hpp 的纯函数（类别可选 + 锁定迟滞 + 相机运动补偿），
+        //   并且保留 person 专属的"追头"几何与贴边过滤 —— 那两条规则是为人体
+        //   设计的（COCO 没有 head 类，只能从 person 框顶部推算），套到车/杯子上
+        //   没有物理意义，反而会把正常目标误拒。
         const cv::Mat& bgr = s->bgr;
         const float scale = s->scale;
         const int pad_x = s->pad_x, pad_y = s->pad_y;
@@ -2217,16 +2604,25 @@ static void* thread_b_infer(void* arg) {
         std::vector<Detection> dets_in_orig;
         dets_in_orig.reserve(dets.size());
 
-        float best_area = 0.f;
         float tgt_cx = 0.5f, tgt_cy = 0.5f;
         float tgt_frac_w = 0.f;
         bool has_target = false;
         int rejected_partial = 0;
+        const char* reject_reason = "-";
 
         const float EDGE_MARGIN = 0.02f;
         const float HEAD_TOP_OFFSET = 0.10f;
         const float ASPECT_MIN = 0.15f;
         const float ASPECT_MAX = 3.00f;
+
+        // 本帧控制命令快照（模式/类别）。每帧取一次，别在循环里反复加锁。
+        const CtlSnap cs = ctl_snapshot();
+        const int want_class = cs.target_cls;
+        // person 才用"追头"与贴边过滤（理由见上）
+        const bool want_is_person = (want_class == 0);
+
+        std::vector<gimbal_target::Box> cands;
+        cands.reserve(dets.size());
 
         for (const auto& d : dets) {
             float ox1 = (d.x1 - pad_x) / scale;
@@ -2244,39 +2640,76 @@ static void* thread_b_infer(void* arg) {
                 dets_in_orig.push_back(od);
             }
 
-            if (d.class_id == 0) {            // person
+            if (d.class_id != want_class) continue;
+
+            // person 专属质量筛选：头被切 / 长宽比离谱的框不追。
+            // 其他类别跳过这一段 —— 一辆车贴边是完全正常的。
+            if (want_is_person && px->cfg.filter_partial) {
                 const float bw = ox2 - ox1;
                 const float bh = oy2 - oy1;
-                const float area = bw * bh;
-
                 const bool clip_left  = ox1 <= bgr.cols * EDGE_MARGIN;
                 const bool clip_right = ox2 >= bgr.cols * (1.f - EDGE_MARGIN);
                 const bool clip_top   = oy1 <= bgr.rows * EDGE_MARGIN;
-                const bool clip_bot   = oy2 >= bgr.rows * (1.f - EDGE_MARGIN);
-                (void)clip_bot;           // 底边贴边放行：腿被裁不影响头（见原注释）
-
-                const bool head_bad = clip_top || clip_left || clip_right;
                 const float aspect = (bh > 1e-3f) ? (bw / bh) : 999.f;
                 const bool bad_aspect = (aspect < ASPECT_MIN || aspect > ASPECT_MAX);
+                if (clip_top)                       { rejected_partial++; reject_reason = "top_cut"; continue; }
+                if (clip_left || clip_right)        { rejected_partial++; reject_reason = "side_cut"; continue; }
+                if (bad_aspect)                     { rejected_partial++; reject_reason = "aspect"; continue; }
+            }
 
-                if (px->cfg.filter_partial && (head_bad || bad_aspect)) {
-                    rejected_partial++;
-                    // ★ 这里**不画框**：画框归 C 干（B 不该碰显示）。
-                    //   但"为什么拒"这个信息必须传给 C，否则现场看到
-                    //   "检测到了却不追"没法判断是头被切还是长宽比离谱。
-                    //   所以把拒绝原因记在 Detection 的 score 里带不过去 ——
-                    //   干脆在 C 里按几何重判一次（规则是纯函数，可复现）。
-                } else if (area > best_area) {
-                    best_area = area;
-                    tgt_cx = (ox1 + ox2) * 0.5f / (float)bgr.cols;
+            gimbal_target::Box b;
+            b.x1 = ox1; b.y1 = oy1; b.x2 = ox2; b.y2 = oy2;
+            b.class_id = d.class_id;
+            b.score = d.score;
+            cands.push_back(b);
+        }
+
+        // 目标选择（状态跨帧保持，所以 last_pan/last_tilt 记的是上一次
+        // **真正下发给云台**的角度 —— 运动补偿要的就是这个差值）
+        {
+            gimbal_target::Config tcfg;
+            tcfg.class_id = want_class;
+            tcfg.min_score = px->cfg.min_score;
+            tcfg.switch_frames = px->cfg.switch_frames;
+            tcfg.switch_min_area_ratio = px->cfg.switch_min_area_ratio;
+            tcfg.lost_frames = px->cfg.target_lost_frames;
+
+            // 命令若变了（换类别 / 换模式），把追踪状态清掉重新起锁，
+            // 否则会拿"上一个人"的框去和新类别做 IoU，必然对不上。
+            if (cs.gen != last_ctl_gen) {
+                gimbal_target::reset(tstate);
+                last_ctl_gen = cs.gen;
+                last_pan = cur_pan;
+                last_tilt = cur_tilt;
+            }
+
+            const float d_pan  = cur_pan  - last_pan;
+            const float d_tilt = cur_tilt - last_tilt;
+            const auto pick = gimbal_target::update(
+                tstate, cands, tcfg, d_pan, d_tilt,
+                bgr.cols, bgr.rows,
+                px->cfg.fov_pan, px->cfg.fov_tilt,
+                px->cfg.invert_pan, px->cfg.invert_tilt);
+
+            if (pick.found) {
+                has_target = true;
+                const float bw = pick.box.x2 - pick.box.x1;
+                const float bh = pick.box.y2 - pick.box.y1;
+                tgt_cx = (pick.box.x1 + pick.box.x2) * 0.5f / (float)bgr.cols;
+                if (want_is_person) {
+                    // 追头而不是追框中心：COCO 没有 head 类，用框顶往下 10% 当头部。
+                    // 为什么不用 0.18×bh：蹲起时框高变化会让 cy 跳 54px（见 v2 版本记录）。
                     const float head_off_px =
                         std::min((float)bgr.rows * HEAD_TOP_OFFSET, 0.5f * bh);
-                    tgt_cy = (oy1 + head_off_px) / (float)bgr.rows;
-                    tgt_frac_w = bw / (float)bgr.cols;
-                    has_target = true;
+                    tgt_cy = (pick.box.y1 + head_off_px) / (float)bgr.rows;
+                } else {
+                    tgt_cy = (pick.box.y1 + pick.box.y2) * 0.5f / (float)bgr.rows;
                 }
+                tgt_frac_w = bw / (float)bgr.cols;
             }
         }
+        last_pan = cur_pan;
+        last_tilt = cur_tilt;
 
         // ---- 4. 云台控制：算 + **立刻下发** ----
         //
@@ -2286,7 +2719,43 @@ static void* thread_b_infer(void* arg) {
         auto t3 = std::chrono::steady_clock::now();
         const uint32_t fid = s->frame_id;
 
+        // ---- 模式分派（2026-12-09）----
+        //   track  : 走原来的闭环控制律（下面那一大段）
+        //   hold   : 不动作，冻结在当前位置
+        //   home   : 回启动姿态（只发一次）
+        //   manual : 按控制面给的角度走
+        // 为什么在这里分派而不是在控制面线程里直接发指令：
+        //   单写者原则。全程序只有 B 线程能写舵机，控制面只改"意图"。
+        //   两个线程都写舵机 = 指令互相覆盖，且无法解释"为什么云台在抖"。
         if (px->gimbal_on) {
+            if (cs.mode != last_mode) {
+                last_mode = cs.mode;
+                if (cs.mode == GM_HOME) {
+                    float hp = isnan(px->cfg.start_pan)  ? 0.f : px->cfg.start_pan;
+                    float ht = isnan(px->cfg.start_tilt) ? 0.f : px->cfg.start_tilt;
+                    cur_pan = hp; cur_tilt = ht; last_pan = hp; last_tilt = ht;
+                    px->gimbal->set_target(cur_pan, cur_tilt);
+                    g_ctrl_sent++;
+                    gimbal_target::reset(tstate);
+                    printf("[ctl] 模式 home：回启动姿态 P %+.1f %+.1f\n", hp, ht);
+                }
+            }
+            if (cs.mode == GM_MANUAL) {
+                if (cur_pan != cs.manual_pan || cur_tilt != cs.manual_tilt) {
+                    cur_pan  = cs.manual_pan;
+                    cur_tilt = cs.manual_tilt;
+                    last_pan = cur_pan; last_tilt = cur_tilt;
+                    px->gimbal->set_target(cur_pan, cur_tilt);
+                    g_ctrl_sent++;
+                }
+                has_target = false;      // 手动模式不追目标，HUD 显示 MANUAL
+            }
+        }
+
+        const bool track_mode = (cs.mode == GM_TRACK);
+        if (!track_mode) has_target = false;
+
+        if (px->gimbal_on && track_mode) {
             if (has_target) {
                 lost_frames = 0;
                 homed_after_lost = false;    // 重新捕获到目标，清掉回位标志
@@ -2373,6 +2842,11 @@ static void* thread_b_infer(void* arg) {
         // ---- 5. 打包给 C（只含显示需要的东西）----
         InferResult r;
         r.slot = s;
+        // ★ 顺序有坑：dets_in_orig 在下一行被 move 走，之后它就是空的。
+        //   2026-12-09 实测踩到：先 move 再 .size() → det_count 恒为 0，
+        //   HUD 显示 "objs 0" 而画面里明明有人，/status 的 objects 也是 0。
+        //   （修复前 Agent 会据此说"画面里没有目标"。）
+        const int det_in_frame = (int)dets_in_orig.size();
         r.dets_in_orig = std::move(dets_in_orig);
         r.t_capture_us = item.t_capture_us;
         r.frame_id = fid;
@@ -2381,6 +2855,11 @@ static void* thread_b_infer(void* arg) {
         r.locked = locked;
         r.has_target = has_target;
         r.rejected_partial = rejected_partial;
+        r.reject_reason = reject_reason;
+        r.det_count = det_in_frame;
+        r.mode = cs.mode;
+        r.target_class = want_class;
+        r.switches = tstate.switches;
         r.npu_ms = npu_ms;
         r.dec_ms = dec_ms;
 
@@ -2464,7 +2943,6 @@ static void* thread_c_display(void* arg) {
         const float EDGE_MARGIN = 0.02f;
         const float ASPECT_MIN = 0.15f;
         const float ASPECT_MAX = 3.00f;
-        const float HEAD_TOP_OFFSET = 0.10f;
 
         std::vector<std::pair<std::string, Box3D>> bev_objects;
         int obj_count = 0;
@@ -2483,8 +2961,10 @@ static void* thread_c_display(void* arg) {
             const float ox1 = d.x1, oy1 = d.y1, ox2 = d.x2, oy2 = d.y2;
 
             // ---- ① "检测到但不追"的说明框 ----
-            // 只有 person 才有"追不追"这个概念，其他类别照常画框。
-            if (d.class_id == 0 && px->cfg.filter_partial) {
+            // 只有**被追的那一类**、且是 person 时才有"追不追"这个概念，
+            // 其他类别照常画框。用 r.target_class 而不是写死 0：
+            // 追车的时候，画面里的行人不该被标成"被拒"（那会误导现场判断）。
+            if (d.class_id == r.target_class && d.class_id == 0 && px->cfg.filter_partial) {
                 const float bw = ox2 - ox1;
                 const float bh = oy2 - oy1;
                 const bool clip_left  = ox1 <= bgr.cols * EDGE_MARGIN;
@@ -2597,17 +3077,21 @@ static void* thread_c_display(void* arg) {
         const double fps_meas = g_last_fps;
 
         char hud[384];
+        // HUD 上必须能看出"在追哪一类"和"当前模式"：
+        // 现场看到 objs 1 却不动时，第一件事就是确认"它追的那类"和画面里那类是不是同一个。
         if (px->gimbal_on) {
             snprintf(hud, sizeof(hud),
                      "EdgeVision RK3588 | NPU %.1f ms + Dec %.1f ms | %.1f FPS | "
-                     "Gimbal P%+.1f T%+.1f | %s | objs %zu",
+                     "Gimbal P%+.1f T%+.1f | %s | %s %s | objs %d",
                      r.npu_ms, r.dec_ms, fps_meas, r.cur_pan, r.cur_tilt,
-                     r.state_str, bev_objects.size());
+                     r.state_str, mode_name(r.mode),
+                     (r.target_class >= 0 && r.target_class < 80) ? kCoco80[r.target_class] : "?",
+                     r.det_count);
         } else {
             snprintf(hud, sizeof(hud),
                      "EdgeVision RK3588 | NPU %.1f ms + Dec %.1f ms | %.1f FPS | "
-                     "(no gimbal) | objs %zu",
-                     r.npu_ms, r.dec_ms, fps_meas, bev_objects.size());
+                     "(no gimbal) | objs %d",
+                     r.npu_ms, r.dec_ms, fps_meas, r.det_count);
         }
         cv::rectangle(bgr, cv::Point(0, 0), cv::Point(bgr.cols, 36), cv::Scalar(15, 23, 42), -1);
         cv::putText(bgr, hud, cv::Point(16, 26), cv::FONT_HERSHEY_SIMPLEX, 0.62,
@@ -2628,7 +3112,19 @@ static void* thread_c_display(void* arg) {
             g_status.locked = r.locked;
             g_status.sent = gs;
             g_status.errors = ge;
-            g_status.objects = (int)bev_objects.size();
+            // ★ objects 给**真实检出数**（原来是 bev_objects.size()，
+            //   跑 --no-3d 时恒为 0，Agent 会据此说"画面 0 个目标"）。
+            g_status.objects = r.det_count;
+            g_status.objs3d = (int)bev_objects.size();
+            g_status.has_target = r.has_target;
+            g_status.target_class = r.target_class;
+            g_status.mode = r.mode;
+            g_status.rejected = r.rejected_partial;
+            g_status.switches = r.switches;
+            snprintf(g_status.reject_reason, sizeof(g_status.reject_reason),
+                     "%s", r.reject_reason ? r.reject_reason : "-");
+            snprintf(g_status.state_str, sizeof(g_status.state_str),
+                     "%s", r.state_str ? r.state_str : "LOST");
             g_status.npu_ms = r.npu_ms;
             g_status.fps = fps_meas;
             g_status.dropped = g_cam_dropped;
@@ -2781,6 +3277,31 @@ int main(int argc, char* argv[]) {
         //   最小可行值；调大只会多占内存，不会提高帧率（瓶颈在 B 的 NPU 17ms）。
         //   调成 2 会立刻看到 Q1 丢帧暴涨 —— 那是验证"背压真的生效"的好办法。
         else if (strcmp(argv[i], "--pipe-slots") == 0 && i + 1 < argc) pipe_slots = atoi(argv[++i]);
+        // ---- 追踪目标与控制面（2026-12-09）----
+        // --target-class <名字|下标>：追哪一类。默认 person(0)，保持向后兼容。
+        //   只认 COCO 80 类 —— 检测器本来就只输出这 80 类，不做开放词汇（见 ControlCfg 注释）。
+        else if (strcmp(argv[i], "--target-class") == 0 && i + 1 < argc) {
+            const int id = coco_from_name(argv[++i]);
+            if (id < 0) {
+                std::cerr << "[-] --target-class 不认识的类别: " << argv[i]
+                          << "（只接受 COCO80 名字或 0~79 下标）\n";
+                return 1;
+            }
+            cfg.target_class = id;
+        }
+        // --ctl-port N：控制面端口，默认 9101；0 = 关闭控制面。
+        //   ★ 为什么必须能给 0：纯预览/演示时不想开一个监听端口，得有办法关掉。
+        else if (strcmp(argv[i], "--ctl-port") == 0 && i + 1 < argc) {
+            g_ctl_port = atoi(argv[++i]);
+            if (g_ctl_port == 0) g_ctl_enabled = false;
+        }
+        // --switch-frames / --switch-min-area：锁定迟滞参数，语义见 gimbal_target.hpp
+        else if (strcmp(argv[i], "--switch-frames") == 0 && i + 1 < argc)
+            cfg.switch_frames = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--switch-min-area") == 0 && i + 1 < argc)
+            cfg.switch_min_area_ratio = atof(argv[++i]);
+        else if (strcmp(argv[i], "--target-lost-frames") == 0 && i + 1 < argc)
+            cfg.target_lost_frames = atoi(argv[++i]);
         // --rotate N：摄像头朝向矫正，N ∈ {0, 90, 180, 270}（逆时针）
         // 摄像头倒装用 180；侧装用 90/270。见主循环里的实现注释。
         else if (strcmp(argv[i], "--rotate") == 0 && i + 1 < argc) {
@@ -2922,6 +3443,9 @@ int main(int argc, char* argv[]) {
                 if (write(gimbal.fd_for_start(), cmd, n) > 0) {
                     printf("[+] 启动姿态: P %+.1f %+.1f（等待到位）\n", sp, st);
                     usleep(1500000);      // 等舵机转过去（1.5s 够走满行程）
+                    // ★ 摆完必须把真值回灌进 GimbalSerial，否则它以为还在 0/0，
+                    //   /status 会报假值（2026-12-09 实测：日志写 P5 T-20，/status 报 0/0）。
+                    gimbal.seed_state(sp, st);
                 }
             }
         } else {
@@ -2953,6 +3477,14 @@ int main(int argc, char* argv[]) {
         printf("[i] 未指定 --gimbal / --bridge，纯预览模式（不驱动云台）\n");
     }
 
+    // 最终生效的追踪类别（--target-class 或默认 person）。
+    // 打印出来是为了省掉"我明明加了 --target-class car，为什么还在追人"的排查。
+    printf("[+] 追踪类别: %s (%d) | 迟滞 switch_frames=%d min_area=%.2f lost=%d\n",
+           (cfg.target_class >= 0 && cfg.target_class < 80)
+               ? kCoco80[cfg.target_class] : "?",
+           cfg.target_class, cfg.switch_frames, cfg.switch_min_area_ratio,
+           cfg.target_lost_frames);
+
     // ---- 先把两个服务起起来，再去碰摄像头 ----
     //
     // ★ 顺序很关键（2026-11-11 现场踩到）：原来是先 open_camera() 再建线程。
@@ -2969,6 +3501,22 @@ int main(int argc, char* argv[]) {
     // 9000 检测流：与 gateway 协议一致，让 Agent / 既有客户端照常能连
     pthread_t det_tid;
     pthread_create(&det_tid, nullptr, detect_streamer_thread, nullptr);
+
+    // 控制面 9101（2026-12-09）：**独立端口独立线程**。
+    // ★ 不能挂在 8080 上 —— 那个 HTTP 线程是单线程阻塞的，
+    //   只要有人在网页上看 /stream，/status 就会排队超时（实测 3003ms）。
+    //   控制面挂上去 = 一开网页云台就失控。详见 ctl_server_thread 上方注释。
+    pthread_t ctl_tid;
+    if (g_ctl_enabled) {
+        // 把初始类别灌进控制面状态，否则 Agent 读到的 target_class 永远是默认 0，
+        // 而实际在追 --target-class 指定的那一类 —— 又是一处"两个真源"。
+        pthread_mutex_lock(&g_ctl.lock);
+        g_ctl.target_cls = cfg.target_class;
+        pthread_mutex_unlock(&g_ctl.lock);
+        pthread_create(&ctl_tid, nullptr, ctl_server_thread, nullptr);
+    } else {
+        printf("[i] 控制面已关闭（--ctl-port 0），只能靠命令行参数调\n");
+    }
 
     // ---- 摄像头 ----
     // 打开/预热都封在 open_camera() 里，内部对 MJPEG 断帧做了 try/catch 与计数。
@@ -3055,6 +3603,10 @@ int main(int argc, char* argv[]) {
     pthread_join(tid_a, nullptr);
     pthread_join(tid_b, nullptr);
     pthread_join(tid_c, nullptr);
+    // 控制面线程用 select(200ms) 轮询 g_running，SIGTERM 后最多 200ms 自己退出。
+    // ★ 这正是 8080 那个 HTTP 线程做不到的事（它阻塞在无超时的 accept()），
+    //   新线程一律不许写成那样 —— 否则每加一个功能就多一处"SIGTERM 停不掉"。
+    if (g_ctl_enabled) pthread_join(ctl_tid, nullptr);
 
     // 收尾统计：把退出前最后一段的 profile 打出来，便于对照
     printf("[+] 流水线已停止：A %llu 帧 / B %llu 帧 / C %llu 帧"

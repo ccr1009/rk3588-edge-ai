@@ -5,13 +5,102 @@
 ## 一句话
 RK3588 EVM3588-B 边缘AI校招项目 + Linux 应用层学习。
 
-> 最后一次更新:**2026-11-21 凌晨 · 安全止血 + 主链路复原**（详见下方「11-20/21 收尾」一节）：
+> 最后一次更新:**2026-12-09 · 云台接入 Agent + 多类别追踪**（详见下方「12-09 云台接入」一节）：
+> ①Agent 里那句写死的「舵机云台还没接入」换成**现场探测四态**（lsusb / systemctl / 9101）
+> ②tracker 新增 9101 控制面（独立线程，实测 `/stream` 拉流时 `/status` 4004ms 超时而控制面 0.7ms）
+> ③追踪目标从写死 person 改成 COCO 80 类可选，加锁定迟滞 + 相机运动补偿（43 项单测）
+> ④顺带修 3 个真缺陷：`/status.objects` 恒 0、`det_count` 恒 0、启动姿态两个真源
+> ⑤gimbal 两个 unit 收进 `lab/services/`（7→9 个），回归 **23/23**。
+>
+> 此前更新:**2026-11-21 凌晨 · 安全止血 + 主链路复原**（详见下方「11-20/21 收尾」一节）：
 > ①板子 root 口令已换（历史里泄露的那份失效）②8 个脱敏提交终于 push 上 `origin/main`
 > ③11-11 的断帧加固真正编进了板上二进制 ④顺手抓到一个**编出 x86 桩假推理**的构建缺陷（TROUBLESHOOTING 第 58 条）
 > ⑤`edgevision.service` 板端回读对齐，OPEN_ISSUES #15 关闭。
 >
-> 此前最后一次更新:**2026-10-30 晚 · 语音链路收尾**(软唤醒上线 / Agent 首轮预热 **28s→1s** / TTS 常驻实测 **5s→1s**)——详见下方 M2 小节。同日更早一次是语音链路实测结果归位(M2 小节 + `BENCHMARKS.md` 2.11 节);此前是 2026-10-28 的 Agent「报警阈值可发现性」缺陷修复;再往前是 2026-10-26 的 `rkllm_init failed`(NPU IOMMU 4 GiB 地址空间耗尽),见下方「关键运行约束」
+> 再往前:**2026-10-30 晚 · 语音链路收尾**(软唤醒上线 / Agent 首轮预热 **28s→1s** / TTS 常驻实测 **5s→1s**)——详见下方 M2 小节。同日更早一次是语音链路实测结果归位(M2 小节 + `BENCHMARKS.md` 2.11 节);此前是 2026-10-28 的 Agent「报警阈值可发现性」缺陷修复;再往前是 2026-10-26 的 `rkllm_init failed`(NPU IOMMU 4 GiB 地址空间耗尽),见下方「关键运行约束」
 
+## 2026-12-09 云台接入 Agent：修掉「写死的旧事实」+ 多类别追踪
+
+> 起因：2026-12-08 23:30 用户问云台，Agent 答「舵机云台还没接入，需要 ESP32 通过 USB 连上」。
+> 用户当场指出「实际上我已经接入了」。核查发现云台**早已接入并跑了 1 小时 12 分**。
+
+### ① 根因：把运行时事实写成了代码常量
+
+- 2026-11-12 云台确实没接。当天实测说「启动舵机跟随」，2B 模型调了
+  `control_service(name=voice)` 把自己关掉 → 当时的正确止血是在
+  [`lab/agent/rkllm_embodied_agent.cpp`](../lab/agent/rkllm_embodied_agent.cpp) 里写死一句
+  「舵机云台还没接入」并 `return true` 短路，同时 prompt 禁止为云台调任何 `control_service`。
+- 2026-11-17 云台跑通，**这句话没人回来删**。
+- 修法不是再写一句新常量，而是**每次现查三处真源**：
+
+| 真源 | 查什么 | 判据 |
+| :--- | :--- | :--- |
+| `lsusb` | 有没有 `303a:1001` | 物理插没插 |
+| `systemctl is-active` | tracker / bridge | 服务起没起 |
+| `127.0.0.1:9101`（80 ms） | 控制面应答 | 活着、能控 |
+
+四态：`alive` / `degraded`（tracker active 但控制面不应答）/ `stopped`（tracker 没跑）/
+`unplugged`（USB 也没有）。**判据的主次**：tracker 才是"能不能控"的决定项——
+实测遇到过 `tracker=inactive, bridge=active`（bridge 有 `Restart=always`），
+写成"至少一个在跑=degraded"会把"根本没在跑"说成"卡住了"。
+
+### ② 新增能力
+
+- **控制面 `9101`**（独立线程 + `select(200ms)`）：`GET STATUS` / `SET CLASS` / `SET MODE` /
+  `SET ANGLES` / `HOME` / `PING`。所有写命令**写后回读**，不一致回 `ERR 5 readback_mismatch`。
+  **为什么不挂 8080**：8080 的 HTTP 线程单线程阻塞，实测有 `/stream` 客户端时
+  `/status` **4004 ms 超时**，而 9101 同期 **0.7 ms**。挂 8080 = 一开网页云台就失控。
+- **多类别追踪**：`--target-class <名字|下标>`，COCO 80 类任选（原来写死 `person`）。
+- **锁定迟滞 + 相机运动补偿**：抽成 [`gimbal_target.hpp`](../esp32_gimbal/host/gimbal_target.hpp)
+  纯函数，43 项单测。补偿用**已知的云台转角**而不是光流（自己转了多少度是已知量，
+  比估计量准且省 CPU）。对照数据：云台转 7°，补偿后 IoU **1.000**，不补偿 **0.145**。
+- **Agent 工具**：`get_gimbal_status` / `control_gimbal(action, target)`；
+  `control_service` 服务表新增 `gimbal` 别名（7 个别名 / 9 个 unit）。
+  服务表里原来**没有舵机**才是 2026-11-12 自杀事故的根因，放进表里是根因级修法。
+
+### ③ 顺带修掉的三个真缺陷
+
+1. **`/status` 的 `objects` 恒为 0**：原来统计的是 `bev_objects.size()`（3D 反投影成功数），
+   跑 `--no-3d` 时永远 0 —— Agent 据此会说"画面 0 个目标"而画面里有人。改为真实检出数，
+   3D 数另开 `objs3d`。
+2. **`det_count` 恒为 0**：`std::move(dets_in_orig)` 之后才取 `.size()`。先取再 move。
+3. **启动姿态两个真源**：`--start-pan/--start-tilt` 是直接写 socket 摆过去的，
+   `GimbalSerial` 内部还停在 0/0 → `/status` 报 P0 T0 而实际 P5 T-20。
+   新增 `seed_state()` 摆完回灌。
+4. **`g_service_in_turn` 跨轮脏值**：它原来在快速通道 `return` 之后赋值，
+   而云台分支会 `return false` 交回 LLM → 那一轮保留**上一轮**的值（上句是"把灯设成心跳"），
+   于是"用云台追人"先去调 `control_led` 被 guard 拒，汇报变成 LED 的内容。
+   **回归第 21 条因此假通过**（碰巧命中"追"字）。修法：本轮状态无条件在函数入口重算。
+
+### ④ 真机验收（判据全部来自设备回读，不采信 Agent 自述）
+
+| 用例 | 结果 |
+| :--- | :--- |
+| 「舵机云台接入了吗」 | ✅ 含"接入了"、不含"还没接入"，快速通道 0.05 s |
+| 「云台现在什么状态」 | ✅ pan/tilt 与 9101 回读一致 |
+| 「用云台追人/追车」 | ✅ 设备回读 `target_class` 一致；**不走 LLM**（确定性祈使句） |
+| 「云台回中」/「云台停住」 | ✅ 回启动姿态 / `mode=hold` |
+| 目标类别切换 | ✅ `SET CLASS car` → 回读 `car`，车流视频 `has_target` 10/10 |
+| `regress.py` | ✅ **23/23**（新增 3 条，含禁止词「还没接入」） |
+| `test_target_select` | ✅ **43/43** |
+
+### ⑤ 服务化（三处「同一件事存两处」一起收）
+
+- `gimbal-tracker.service` 原写着 `w4_edgevision_gimbal_preview.v2`，板上跑的是 `v6_home`。
+  重写后：`Requires=gimbal-bridge`、`ExecStartPre` 等 9100、`Restart=on-failure`、
+  `KillSignal=SIGKILL` + `SuccessExitStatus=SIGKILL`、参数走 `/etc/default/gimbal-tracker`。
+- 两个 unit 从 `esp32_gimbal/` 移进 [`lab/services/`](../lab/services)（与其他服务同一权威副本），
+  `7 → 9` 个 unit，`control_service` 别名 `6 → 7`。
+- 实测 systemd 托管：`tracker active / NRestarts=0`、9100+9101+8080 均在听、
+  `/status` 与 9101 的 pan/tilt 一致。
+
+### ⑥ 仍未做（别宣称）
+
+- **开放词汇**（"追外卖员""追穿红衣服的"）—— 需 YOLO-World/GroundingDroid 类模型 + 文本分支，
+  周级工作量且抢 NPU。Agent 会**明确拒掉**并给出最接近的类别。
+- **完整 MOT（ByteTrack/GMC）** —— 本次是"锁定迟滞 + 角度补偿"的轻量方案。
+  `track/` 里的 numpy 原型没接主线（依赖 scipy），够不够用要先测再定。
+- **近场人像**仍被 `top_cut` 拒 —— 几何约束，见 `esp32_gimbal/README.md` 8.7.5。
 ## 2026-12-03 双路 USB 摄像头连续 YOLO 检测
 
 - 同一进程内，两条线程分别从 `/dev/video81` 和 `/dev/video83` 取帧，各自完成 OpenCV 解码、预处理、RKNN 推理和后处理。入口为 [edgevision_dual_camera.cpp](../lab/vision/edgevision_dual_camera.cpp)。

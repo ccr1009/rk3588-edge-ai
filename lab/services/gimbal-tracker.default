@@ -1,0 +1,23 @@
+# /etc/default/gimbal-tracker —— 云台追踪（gimbal-tracker.service）的运行参数
+#
+# 改完执行: systemctl restart gimbal-tracker
+# 为什么参数走这里而不是写死在 unit 里：换摄像头/换安装姿态时只改这个文件，
+# 不用碰 /etc/systemd/system/ 下那份（它不在仓库里，改了没有版本记录）。
+
+# 摄像头设备
+#   /dev/video83 = cam2（当前在用；cam1 /dev/video81 2026-11-11 起硬件损坏）
+# ⚠️ 与 edgevision（9000 网关）、edgevision-preview（8080）、
+#    edgevision-dashboard-cam（8090 摄像头模式）抢同一个 UVC，同一时刻只能一个。
+GIMBAL_CAM=/dev/video83
+
+# 控制面端口（127.0.0.1 only）。0 = 关闭控制面（只剩网页预览）。
+# Agent 的 get_gimbal_status / control_gimbal 靠它取真值。
+GIMBAL_CTL_PORT=9101
+
+# 启动姿态与追踪参数：
+#   --no-3d                   只用 2D 检测框（3D 反投影假设的安装参数与实际不符，会失真）
+#   --start-pan 5 --start-tilt -20   上电先摆到这个"已确认能看到人"的角度
+#   --lost-home-frames 30     连续 30 帧（约 1.2s）没目标就回启动姿态
+#   --target-class person     默认追人；改成 car/bus/truck/... 可换目标类别
+# 调参参考: README 8.7 / TUNING_LOG.md
+GIMBAL_ARGS=--no-3d --start-pan 5 --start-tilt -20 --lost-home-frames 30 --target-class person

@@ -1,6 +1,6 @@
 # Agent 工具清单与设计取舍
 
-> 7 个硬件工具的契约：**模型看到什么、参数怎么传、返回什么结构、失败长什么样**。
+> 9 个硬件工具的契约：**模型看到什么、参数怎么传、返回什么结构、失败长什么样**。
 > 面试常问「你的工具怎么设计的、模型为什么会误用」——这份就是答案。
 >
 > 相关：[ARCHITECTURE.md](../ARCHITECTURE.md) ｜ [TROUBLESHOOTING.md](../TROUBLESHOOTING.md) 第 19/20/23/28 条
@@ -17,9 +17,11 @@
 | `get_vision_telemetry` | 无 | 视觉网关最新检测框（坐标/类别/置信度/新鲜度） | ❌ 只读 |
 | `get_patrol_events` | `tail` (string) | 巡检事件历史（ts / type / summary），研判"过去发生过什么" | ❌ 只读 |
 | `get_patrol_status` | 无 | 巡检守护**当前运行态**（是否在跑、实际生效阈值、pid、快照新鲜度） | ❌ 只读 |
-| `control_service` | `name` + `action` (enum) | 启停板载子系统：看板(:8090) / 推流(:9000) / 巡检守护 / **语音网关自身** | ✅ **操作系统服务** |
+| `control_service` | `name` + `action` (enum) | 启停板载子系统：看板(:8090) / 推流(:9000) / 巡检守护 / **语音网关自身** / **云台(:9101)** | ✅ **操作系统服务** |
+| `get_gimbal_status` | 无 | 云台四态（alive/degraded/stopped/unplugged）+ pan/tilt + 追踪类别 + 拒绝原因 | ❌ 只读 |
+| `control_gimbal` | `action` + `target` | 追某类（track）/ 冻结（hold）/ 回启动姿态（home）/ 指角度（point） | ✅ **写硬件（舵机）** |
 
-**只有 2 个写操作**（`control_led` 写硬件、`control_service` 操作系统服务），其余只读——这是刻意的：
+**只有 3 个写操作**（`control_led` 写 LED、`control_gimbal` 写舵机、`control_service` 操作系统服务），其余只读——这是刻意的：
 Agent 的主要价值是"研判 + 在明确指令下执行单一动作"，不是让它自由操作硬件。
 
 ---
@@ -272,4 +274,4 @@ Agent 的主要价值是"研判 + 在明确指令下执行单一动作"，不是
 - 多步推理的演示设计：[`AGENT_MULTISTEP_DEMO.md`](AGENT_MULTISTEP_DEMO.md)
 - 巡检守护（快层）为什么不用 LLM：[`PATROL_DAEMON_DESIGN.md`](PATROL_DAEMON_DESIGN.md)
 - 12 条用例与故障注入：[`AGENT_TEST_PLAN.md`](AGENT_TEST_PLAN.md)
-- 代码：`lab/agent/rkllm_embodied_agent.cpp`（工具 schema 在第 1181~1260 行）
+- 代码：`lab/agent/rkllm_embodied_agent.cpp`（工具 schema 见 `tools_json`）

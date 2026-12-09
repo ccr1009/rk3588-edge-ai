@@ -358,6 +358,28 @@ D:\a研究生\项目\rk3588项目\
     串口零错误、每条命令 ok)但系统不收敛 → 该问"这套逻辑依赖什么前提,现在还成立吗";
     **观察该变而不变的量**(`dx` 恒为 0.103 本身就说明回路断了)。
   - 数据:`docs/BENCHMARKS.md` **2.13**(含 6 条局限:未标定 FOV、置信度偏低、跑在 PC 上、单舵机等)。
+- ✅ **云台接入 Agent + 多类别追踪(2026-12-09)**:起因是 2026-12-08 用户问云台,Agent 答「舵机云台还没接入」,
+  而 `gimbal-tracker` 已 **active 1 小时 12 分**。根因=**把运行时事实写成了代码常量**(2026-11-12 的正确止血没人回来删)。
+  修法=每次现查三处真源(`lsusb` 303a:1001 / `systemctl is-active` / `127.0.0.1:9101`),四态分流
+  alive/degraded/stopped/unplugged。**判据主次**:tracker 才是"能不能控"的决定项(实测 `tracker=inactive, bridge=active`
+  时写成"任一在跑=degraded"会把"没在跑"说成"卡住了")。
+  - **新增控制面 9101**(独立线程 + `select(200ms)`)。**不能挂 8080**:实测有 `/stream` 客户端时 `/status`
+    **4004ms 超时**,而 9101 同期 **0.7ms** —— 挂上去=一开网页云台就失控。
+  - **多类别追踪**:`--target-class <名字|下标>`,COCO 80 类可选(原来写死 person)。锁定迟滞 + 相机运动补偿抽成
+    `gimbal_target.hpp` 纯函数,**43 项单测**。补偿用**已知云台转角**而非光流;对照:转 7° 后补偿 IoU **1.000**、
+    不补偿 **0.145**(< gate 0.30 ⇒ 会被当成新目标)。
+  - **Agent 工具**:`get_gimbal_status` / `control_gimbal`;`control_service` 服务表补 `gimbal` 别名
+    (7 别名 / 9 unit)。**服务表里原来没有舵机才是 2026-11-12 自杀事故的根因**,放进表里是根因级修法。
+  - **顺带修 4 个真缺陷**:`/status.objects` 恒 0(统计的是 3D 数,`--no-3d` 下永远 0)、`det_count` 恒 0
+    (move 后才取 size)、启动姿态两个真源(新增 `seed_state`)、`g_service_in_turn` 跨轮脏值
+    (在快速通道 return 之后赋值 ⇒ 上一轮的值漏到这一轮,导致回归假通过)。
+  - **服务化**:`gimbal-tracker` 原指着 `v2` 而板上跑 `v6_home`,重写 unit(`Requires` bridge / `ExecStartPre`
+    等 9100 / `Restart=on-failure` / `KillSignal=SIGKILL`),参数走 `/etc/default/gimbal-tracker`;两个 unit 移进
+    `lab/services/`(7→9 个)。实测 systemd 托管 `active / NRestarts=0`。
+  - **验收**:回归 `regress.py` **23/23**(新增 3 条云台用例带禁止词「还没接入」)、`test_target_select` **43/43**、
+    车流视频 `--target-class car` `has_target` **10/10**、`/status` 与 9101 pan/tilt 一致。
+  - ⚠️ **仍未做**:开放词汇(「追外卖员」——Agent 会明确拒绝并给最接近的类别)、完整 MOT(ByteTrack/GMC)、
+    近场人像仍被 `top_cut` 拒(几何约束,见 `esp32_gimbal/README.md` 8.7.5)。
 - 🚧 **NPUD 推理服务化 Phase 0 完成(2026-10-29)**:计划 `docs/tech_notes/NPUD_SERVICE_PLAN.md`。**推翻原立项前提**——`run_agent.sh` 称「gateway 常驻时起 rkllm 必失败」,三轮复现证明**三者共存正常**,失败只在**第 2 个 rkllm**。**方法论**:脚本注释是故障后的推断不是事实,**过度归因**是常见事故形态。**下一步 Phase 1**。
 - ✅ **`cap >> bgr` 断帧即 Aborted 修复(2026-11-11)**,详见 TROUBLESHOOTING **第 53 条**。
   - **现象**:`run_gimbal_tracking.sh` 纯预览跑 ~2s 后 `terminate called after throwing 'cv::Exception'`:

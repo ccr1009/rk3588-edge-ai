@@ -1,0 +1,57 @@
+[Unit]
+Description=EdgeVision Gimbal Tracker (NPU YOLO + 2-axis servo tracking + 9101 control plane)
+Documentation=file:///root/lab/w4_edgevision_gimbal_preview.cpp
+# ★ 2026-12-09 重写。旧版是 2026-11-17 的，三条都过期了：
+#   ① ExecStart 指 w4_edgevision_gimbal_preview.v2，板上实际跑的是 v6_home；
+#   ② 没有 Requires/After bridge，tracker 抢跑会连不上 9100 然后退化成纯预览；
+#   ③ Restart=no + 没有 SIGHUP 保护，相机坏一次就永远死在那里。
+#
+# 与 bridge 的关系是 Requires（不是 Wants）：没有 bridge 就没有 USB 通路，
+# tracker 起来也只能空转，那不是"降级"，是"没意义"。
+Requires=gimbal-bridge.service
+After=network.target gimbal-bridge.service
+
+# 与 9000 网关 / 8080 预览 / 8090 摄像头看板互斥：这几个都抢同一颗 UVC。
+# 不在 unit 层写 Conflicts= —— 那是**静默 stop**，用户看不到自己的推流断了。
+# 由 Agent 的 control_service 在 start 前用 fuser 探测并如实拒绝（见
+# rkllm_embodied_agent.cpp 的 camera_busy 分支）。
+
+[Service]
+Type=simple
+WorkingDirectory=/root/lab
+EnvironmentFile=-/etc/default/gimbal-tracker
+
+# 摄像头 / 控制面端口 / 姿态参数全部走 EnvironmentFile，改完 restart 即可：
+#   GIMBAL_CAM=/dev/video83
+#   GIMBAL_CTL_PORT=9101
+#   GIMBAL_ARGS=--no-3d --start-pan 5 --start-tilt -20 --lost-home-frames 30
+ExecStart=/root/lab/w4_edgevision_gimbal_preview $GIMBAL_CAM \
+    --bridge 127.0.0.1:9100 --ctl-port $GIMBAL_CTL_PORT $GIMBAL_ARGS
+
+# 启动前等 9100 真的在监听（最多 10 秒）。bridge 的 Type=simple 只保证
+# 进程起来了，不代表端口已经 listen —— 这个 race 2026-11-17 踩过一次。
+ExecStartPre=/bin/bash -c 'for i in $(seq 1 20); do ss -ltn | grep -q 127.0.0.1:9100 && exit 0; sleep 0.5; done; echo "Bridge 9100 not ready" >&2; exit 1'
+
+# ★ 这个程序 SIGTERM 停不掉：HTTP 线程阻塞在无超时的 accept() 里，
+#   pthread_join 永久阻塞，进程变僵尸且 8080 一直被占（HEAD_TRACKING.md 第六节）。
+#   已知未修（超出本次范围），所以 unit 层用 SIGKILL 兜住。
+#   代价是拿不到它的优雅清理 —— 但它没有需要落盘的状态。
+KillSignal=SIGKILL
+KillMode=mixed
+TimeoutStopSec=5
+# 配 SuccessExitStatus：被 SIGKILL 杀掉的退出状态默认判 failed，
+# 而 control_service 的判据是 `is-active != active` 算停成功 —— 但用户
+# 看到 `systemctl status` 显示 failed 会以为出了问题。
+SuccessExitStatus=SIGKILL
+
+Restart=on-failure
+RestartSec=3
+# 相机坏了会一直失败重启 → 限制次数，避免把 journal 刷爆
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+StandardOutput=append:/tmp/gimbal_tracker.log
+StandardError=append:/tmp/gimbal_tracker.log
+
+[Install]
+WantedBy=multi-user.target
