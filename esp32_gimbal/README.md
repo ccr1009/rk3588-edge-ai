@@ -93,7 +93,13 @@ NPU 17.0 ms + Dec 3.2 ms | 30.0 FPS | Gimbal P+12.3 T-16.4 | LOCK
 > - ⚠️ pan 方向由 `g_rotate` 自动推导，**不要手动加 `--invert-pan`**（会双重翻转）
 > - ⚠️ 与 `edgevision-preview.service` / `edgevision-dashboard-cam.service`
 >   **抢占摄像头与 8080 端口**，跑云台前需先停它们（已 disable）
-> - ⚠️ **近场人像仍会被 `top_cut` 拒**（框占画面 >70%，头出画）—— 几何约束，
+> - ✅ **能追手机**（`cell phone`，class_id=67）。实测：举正对镜头、屏朝外时
+>   检出率 **98.5%**（445/452 帧）、最高置信度 **0.87**、锁定率 **91.3%**；
+>   但斜着拿/离太远会掉到 3.5%。自检脚本：`host/phone_check.py`
+>   （板端 `/root/phone_check.py`，同时采 9000 检出与 8080 角度，把"检出"和
+>   "云台动没动"放同一条时间线判定）。复现命令与三组对照见 `docs/BENCHMARKS.md` 2.15 ⑥。
+> - ⚠️ **别用降 `--min-score` 来救小目标**：实测 0.40→0.25 检出率无变化
+>   （负结论，已记入 BENCHMARKS）。> - ⚠️ **近场人像仍会被 `top_cut` 拒**（框占画面 >70%，头出画）—— 几何约束，
 >   见 8.7.5，不是本次改坏的。`/status` 的 `reject_reason` 会写明原因。
 
 ---
