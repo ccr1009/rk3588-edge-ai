@@ -1911,7 +1911,19 @@ bool try_fast_path(const std::string& q, std::string& out) {
     //   ③ 控制面 9101 有没有应答（活着、能控）
     // 三者组合出 4 种状态，各自说不同的话。这样下次再换硬件/改部署，
     // 也不用回来改这句话。
-    if (has_any(q, {"舵机", "云台", "伺服", "gimbal"})) {
+    //
+    // ★ 入口条件不能只认"云台/舵机"这两个名词（2026-12-09 实测踩到）：
+    //   用户说「别追了」—— 这里一个名词都没有，于是**根本没进云台分支**，
+    //   掉到 LLM 路径，模型拿上文（刚聊过灯）编了段 LED 的汇报。
+    //   而且回归判据只查"含期望词 停/冻结"，LLM 那段话里碰巧有"停止"二字 → **假通过**。
+    //   教训：① 意图路由要认**动作**，不能只认名词（"别追了/停止/关掉"本身就是指令）；
+    //         ② 回归的期望词必须配禁止词，否则"答非所问"会被算成通过。
+    const bool gimbal_topic =
+        has_any(q, {"舵机", "云台", "伺服", "gimbal"}) ||
+        // 无主语的动作也归到云台（本项目里"追"只有云台会追）
+        has_any(q, {"别追", "不要追", "停止追", "停下追", "追踪", "追人", "追车",
+                    "追那个", "跟着它", "跟住"});
+    if (gimbal_topic) {
         const std::string probe = gimbal_probe();
 
         // ★ 先判"这是不是在问状态"，再判"这是不是在下指令"（2026-12-09 修）。
@@ -1936,26 +1948,41 @@ bool try_fast_path(const std::string& q, std::string& out) {
         //      最后汇报变成了 LED 的内容（灯还被 guard 拒了）。
         //   这和"打开看板"走快速通道是同一个判断：**意图明确的祈使句不该问模型**。
         //   拿不准的一律 return false 交回 LLM（比如"看看画面里有什么，然后决定追谁"）。
+        //
+        // ★ 关键词必须覆盖用户真实会说的说法（2026-12-09 用户实测踩到）：
+        //   他说「停止舵机」，而 wants_hold 原来只有 {停住, 冻结, 别动, 停下}，
+        //   **没有"停止"** → 三个 wants 全 false → 掉进状态查询分支，
+        //   答了句"云台在跑…画面里没有可追的人目标" —— 用户让它停，它汇报了现状。
+        //   教训：这类关键词表要按**用户的真实说法**补，不是按自己写代码时的用词。
+        //   已补：停止/停/关掉/关/别追/不要追/暂停/歇着。
         const bool wants_action = !is_question && has_any(q, {"追", "跟着", "锁定"});
         const bool wants_home   = !is_question && has_any(q, {"回中", "归位", "回正", "复位"});
-        const bool wants_hold   = !is_question && has_any(q, {"停住", "冻结", "别动", "停下"});
+        const bool wants_hold   = !is_question &&
+            has_any(q, {"停住", "停下", "停止", "暂停", "冻结", "别动", "别追",
+                        "不要追", "关掉", "关闭", "关了", "停止追踪", "停下追踪"});
 
-        if ((wants_action || wants_home || wants_hold) &&
+        // ★ 顺序：hold 要排在 action 前面判（2026-12-09）。
+        //   "别追了""停止追踪"里同时含"追"字 → wants_action 也是 true。
+        //   如果先判 action，就会走"追某类"分支 → 找不到类名 → 反问"要转向谁"，
+        //   用户说"别追了"却得到"追谁？"。**先判否定式**是唯一正确的顺序。
+        if (wants_hold && probe.find("\"status\": \"alive\"") != std::string::npos) {
+            const std::string r = gimbal_ctl_query("SET MODE hold");
+            const std::string pan = extract_json_field(probe, "pan");
+            const std::string tilt = extract_json_field(probe, "tilt");
+            out = (r.rfind("OK", 0) == 0)
+                ? ("云台停在当前位置了（pan " + pan + " 度、tilt " + tilt + " 度）。"
+                   "要恢复说\"追人\"或\"追车\"。")
+                : ("停住失败：" + r);
+            return true;
+        }
+
+        if ((wants_action || wants_home) &&
             probe.find("\"status\": \"alive\"") != std::string::npos) {
 
             if (wants_home) {
                 const std::string r = gimbal_ctl_query("SET MODE home");
                 out = (r.rfind("OK", 0) == 0) ? "云台回启动姿态了。"
                                               : "回中失败：" + r;
-                return true;
-            }
-            if (wants_hold) {
-                const std::string r = gimbal_ctl_query("SET MODE hold");
-                const std::string pan = extract_json_field(probe, "pan");
-                const std::string tilt = extract_json_field(probe, "tilt");
-                out = (r.rfind("OK", 0) == 0)
-                    ? ("云台停在当前位置了（pan " + pan + " 度、tilt " + tilt + " 度）。")
-                    : ("停住失败：" + r);
                 return true;
             }
 
