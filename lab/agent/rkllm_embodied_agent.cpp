@@ -1210,6 +1210,21 @@ std::string tool_control_service(const std::string& name, const std::string& act
 
     std::string out = run_cmd("systemctl " + action + " " + svc->unit + " 2>&1");
 
+    // ★ start 前先 reset-failed（2026-12-09 实测踩到）。
+    //
+    //   gimbal-tracker 有 StartLimitBurst=5 / StartLimitIntervalSec=120。
+    //   相机节点变了 → 连续失败 5 次 → systemd 进入 "Start request repeated
+    //   too quickly" 状态 → **之后连手动 start 都直接失败**，
+    //   用户说"开启"，得到的永远是"起不来"，而且状态是 failed 不是 inactive。
+    //
+    //   这时必须 reset-failed 才能重新尝试。放在 start **失败之后**做重试，
+    //   而不是无条件先 reset —— 否则会把 start 限流这个保护机制废掉
+    //   （它本来就是为了防止"相机坏了无限重启刷爆 journal"）。
+    if (action == "start" && out.find("repeated too quickly") != std::string::npos) {
+        run_cmd(std::string("systemctl reset-failed ") + svc->unit + " 2>&1");
+        out = run_cmd("systemctl " + action + " " + svc->unit + " 2>&1");
+    }
+
     // start/stop 是异步的：systemctl 返回不代表服务真的起来了。
     // 等 3 秒再查真实状态，否则会把"启动失败"报成成功（LED trigger 那次的教训）。
     if (action != "status") sleep(3);
@@ -1231,6 +1246,11 @@ std::string tool_control_service(const std::string& name, const std::string& act
         // preview 用 HTTP 探针：它起来后 HTTP 线程要等主循环产出第一帧，
         // 相机没帧时端口开了也不响应 —— 必须验到有响应体才算成功。
         else if (a == "preview")       ok = http_ok("8080", 15);
+        // ★ 云台用 9101 控制面探针（2026-12-09 补）：
+        //   只查 is-active 会在"进程活着但 NPU 模型没加载/相机打不开"的窗口里
+        //   误报成功。9101 是 tracker 主循环起来后才 listen 的，它通不通
+        //   才是"云台能不能控"的真判据。
+        else if (a == "gimbal")        ok = port_ok("9101", 20);
         if (!ok) not_ready = true;
     }
 
@@ -1990,21 +2010,78 @@ bool try_fast_path(const std::string& q, std::string& out) {
         const std::string dev_class = extract_json_field(probe, "target_class");
         const std::string dev_class_zh = gimbal_intent::class_zh(dev_class);
 
-        // ★ 顺序：hold 要排在 action 前面判（2026-12-09）。
-        //   "别追了""停止追踪"里同时含"追"字 → wants_action 也是 true。
-        //   如果先判 action，就会走"追某类"分支 → 找不到类名 → 反问"要转向谁"，
-        //   用户说"别追了"却得到"追谁？"。**先判否定式**是唯一正确的顺序。
-        if (wants_hold && dev_alive) {
+        // ═══════════════════════════════════════════════════════════════════
+        //  ★★ 服务没起时，「开启/追/回中」= 真的把它起来（2026-12-09 晚，用户要求）
+        //
+        //  用户原话："我希望我说'开启舵机跟踪'就执行
+        //             systemctl start gimbal-bridge gimbal-tracker"
+        //
+        //  在此之前这里是死路：probe 报 stopped → wants_start 分支被 dev_alive
+        //  挡住 → 掉进"状态汇报" → 答"服务没在跑，得先手动起"。
+        //  用户说了"开启"，得到的是"你自己去开"。
+        //
+        //  为什么现在敢在 agent 里 start：
+        //    ① 用户明确要求 —— 不是我自己加的"智能"；
+        //    ② camera_busy 前置检查在 tool_control_service 里，相机被占着时
+        //       会**如实拒绝并说是谁占的**，不会静默顶掉 9000 网关/8080 预览；
+        //    ③ 启动后必须验 9101 真的 listen（tool_control_service 的
+        //       `a == "gimbal"` 分支），不能只看 is-active。
+        //  即：这是"用户下指令 → 执行 → 回读验证"，不是"agent 觉得该开就开"。
+        //
+        //  ★ 为什么 wants_action 也放行：用户说"追人"，意图就是"让它去追人"，
+        //    不是"告诉我它没开"。只对「开启」放行、对「追人」不放行是半截子 ——
+        //    用户换个说法又撞墙。这是同一个意图的两种说法。
+        //
+        //  ★ 为什么 wants_hold 不放行：服务本来就没跑，"停止"的正确回答是
+        //    "已经停着呢"，不是先启动再停止。
+        // ═══════════════════════════════════════════════════════════════════
+        bool alive = dev_alive;
+        std::string probe2 = probe;
+        if (!alive && (wants_start || wants_action || wants_home)) {
+            const std::string r = tool_control_service("gimbal", "start");
+            if (r.find("\"success\": true") == std::string::npos) {
+                if (r.find("camera_busy") != std::string::npos) {
+                    const std::string by = extract_json_field(r, "held_by");
+                    out = "启动不了：摄像头被 " + by + " 占着。"
+                          "云台和推流/预览抢同一颗 UVC，物理上不能同时开。"
+                          "要开云台得先停掉它 —— 说\"停掉预览\"或\"停掉网关\"我来停。";
+                } else {
+                    const std::string detail = extract_json_field(r, "error_detail");
+                    out = "云台起不来" + (detail.empty() ? std::string("。")
+                                                       : ("：" + detail + "。")) +
+                          "可以先问\"云台什么状态\"看原因。";
+                }
+                return true;
+            }
+            // 启动成功：重新取真值（启动是异步的，不能用旧快照）
+            probe2 = gimbal_probe();
+            alive  = probe2.find("\"status\": \"alive\"") != std::string::npos;
+            if (!alive) {
+                out = "服务已启动（gimbal-bridge + gimbal-tracker），"
+                      "但控制面 9101 还没应答 —— 多半是 NPU 模型还在加载或摄像头没出帧。"
+                      "等几秒再问\"云台什么状态\"。";
+                return true;
+            }
+            // 起来了 → 继续往下走正常流程（设类别/切模式），但用新快照
+        }
+
+        // 用最新快照的字段（服务刚被启动时 probe 已过期）
+        const std::string mode_now  = extract_json_field(probe2, "mode");
+        const std::string class_now = extract_json_field(probe2, "target_class");
+        const std::string class_now_zh = gimbal_intent::class_zh(class_now);
+        const bool started_by_us = (!dev_alive && alive);
+
+        // 顺序：hold 要排在 action 前面判（"别追了"里也有"追"字）。
+        if (wants_hold && alive) {
             const std::string r = gimbal_ctl_query("SET MODE hold");
-            const std::string pan = extract_json_field(probe, "pan");
-            const std::string tilt = extract_json_field(probe, "tilt");
+            const std::string pan = extract_json_field(probe2, "pan");
+            const std::string tilt = extract_json_field(probe2, "tilt");
             out = (r.rfind("OK", 0) == 0)
                 ? ("云台停在当前位置了（pan " + pan + " 度、tilt " + tilt + " 度）。"
                    "要恢复说\"启动舵机\"或\"追人\"。")
                 : ("停住失败：" + r);
             return true;
         }
-
         // ★ 纯状态切换：「启动舵机」「开始跟踪」「继续追」—— **类别不是必需信息**
         //
         //   三种情况分开说，都不能反问：
@@ -2015,12 +2092,12 @@ bool try_fast_path(const std::string& q, std::string& out) {
         //   为什么不能反问：`SET MODE track` 根本不需要 class，
         //   设备自己记着 target_cls。用户说"启动"是个状态切换，
         //   不是指认目标。反问等于假装自己不知道一件它其实知道的事。
-        if (wants_start && !wants_action && !wants_home && dev_alive) {
-            if (dev_mode == "track") {
-                out = "云台本来就在追踪模式，正在追" + dev_class_zh + "。";
-                if (extract_json_field(probe, "has_target") != "true")
-                    out += "画面里暂时没有" + dev_class_zh + "，它在等目标进来。";
-                else if (extract_json_field(probe, "locked") == "true")
+        if (wants_start && !wants_action && !wants_home && alive) {
+            if (mode_now == "track") {
+                out = "云台本来就在追踪模式，正在追" + class_now_zh + "。";
+                if (extract_json_field(probe2, "has_target") != "true")
+                    out += "画面里暂时没有" + class_now_zh + "，它在等目标进来。";
+                else if (extract_json_field(probe2, "locked") == "true")
                     out += "已经锁定目标了。";
             } else {
                 const std::string mr = gimbal_ctl_query("SET MODE track");
@@ -2034,14 +2111,15 @@ bool try_fast_path(const std::string& q, std::string& out) {
                           extract_json_field(after, "mode") + "，没切成功。";
                     return true;
                 }
-                out = "好，云台开始追踪了，追" + dev_class_zh +
+                out = "好，云台开始追踪了，追" + class_now_zh +
                       "（你没说换目标，我沿用了当前的类别）。"
                       "要换就说\"追车\"或\"追杯子\"。";
             }
+            if (started_by_us) out = "云台服务已启动。" + out;
             return true;
         }
 
-        if ((wants_action || wants_home) && dev_alive) {
+        if ((wants_action || wants_home) && alive) {
 
             if (wants_home) {
                 const std::string r = gimbal_ctl_query("SET MODE home");
@@ -2109,11 +2187,11 @@ bool try_fast_path(const std::string& q, std::string& out) {
             if (cls.empty()) {
                 if (wants_start) {
                     // 状态切换型：沿用设备当前类别；设备也没有就用 person
-                    cls = dev_class.empty() ? "person" : dev_class;
+                    cls = class_now.empty() ? "person" : class_now;
                 } else {
                     // 个体指认型：报现状 + 给选项，不反问
-                    out = "云台现在" + dev_mode + "模式";
-                    if (!dev_class.empty()) out += "，类别是" + dev_class_zh;
+                    out = "云台现在" + mode_now + "模式";
+                    if (!class_now.empty()) out += "，类别是" + class_now_zh;
                     out += "。我只能按类别追 —— 要换就说\"追车\"\"追杯子\"这类。";
                     return true;
                 }
@@ -2153,14 +2231,15 @@ bool try_fast_path(const std::string& q, std::string& out) {
             //   用户说了目标 → 直接报
             //   用户没说（"启动舵机"）→ 必须说"沿用了当前的类别"或"用了默认"
             //   否则用户会以为是自己刚才说的目标生效了，实际是旧值。
+            if (started_by_us) out = "云台服务已启动。";
             if (!explicit_class.empty()) {
-                out = "好，云台现在追" + name + "。";
-            } else if (dev_class.empty()) {
-                out = "云台按默认类别开始追" + name + "（你还没指定过目标）。"
-                      "要换就说\"追车\"或\"追杯子\"。";
+                out += "好，云台现在追" + name + "。";
+            } else if (class_now.empty()) {
+                out += "云台按默认类别开始追" + name + "（你还没指定过目标）。"
+                       "要换就说\"追车\"或\"追杯子\"。";
             } else {
-                out = "好，云台开始追踪了，追" + name +
-                      "（你没说换目标，我沿用了当前的类别）。";
+                out += "好，云台开始追踪了，追" + name +
+                       "（你没说换目标，我沿用了当前的类别）。";
             }
             if (hvt != "true") out += "画面里暂时没有" + name + "，它会保持不动等目标进来。";
             return true;

@@ -5,10 +5,25 @@
 # 不用碰 /etc/systemd/system/ 下那份（它不在仓库里，改了没有版本记录）。
 
 # 摄像头设备
-#   /dev/video83 = cam2（当前在用；cam1 /dev/video81 2026-11-11 起硬件损坏）
+#
+# ★ 用 by-id 稳定路径，不要写 /dev/videoNN（2026-12-09 实测踩到）。
+#
+#   踩坑经过：原来写死 /dev/video83（cam2）。20:58 摄像头重新枚举后
+#   那个节点变成 /dev/video81，于是 gimbal-tracker 起来立刻
+#   "[-] 无法打开摄像头: /dev/video83" → 退出 → 反复重启 →
+#   撞上 StartLimitBurst → systemd 进入 "Start request repeated too quickly"
+#   → 之后 `systemctl start` 直接失败，连手动都起不来。
+#
+#   /dev/videoNN 的编号取决于 USB 枚举顺序，插拔一次就可能全变。
+#   by-id 路径由设备序列号决定，不随枚举顺序变。
+#
+#   查实际路径：
+#     ls -l /dev/v4l/by-id/ | grep -i webcam
+#   当前设备是 Trust HDI Webcam，index0 才是取流节点（index1 是 metadata）。
+#
 # ⚠️ 与 edgevision（9000 网关）、edgevision-preview（8080）、
 #    edgevision-dashboard-cam（8090 摄像头模式）抢同一个 UVC，同一时刻只能一个。
-GIMBAL_CAM=/dev/video83
+GIMBAL_CAM=/dev/v4l/by-id/usb-HDI_Webcam_USB_HDI_Webcam_USB_HDI_Webcam_USB-video-index0
 
 # 控制面端口（127.0.0.1 only）。0 = 关闭控制面（只剩网页预览）。
 # Agent 的 get_gimbal_status / control_gimbal 靠它取真值。
