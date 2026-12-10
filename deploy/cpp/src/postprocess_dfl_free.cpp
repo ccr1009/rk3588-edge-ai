@@ -3,15 +3,24 @@
 #include <cmath>
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <array>
 
 namespace dflfree {
 
-AnchorTable::AnchorTable() {
+// ★ 2026-12-10：原来是写死 640/8400 的固定数组，导致 960 模型只能解码 44.4%。
+//   现在按 imgsz 动态构造，三种 stride 的网格数跟着变：
+//     640 -> 80/40/20 -> 8400
+//     960 -> 120/60/30 -> 18900
+AnchorTable::AnchorTable(int imgsz) {
     const int strides[3] = {8, 16, 32};
+    num = anchors_for(imgsz);
+    xy.resize(num);
+    stride.resize(num);
     int idx = 0;
     for (int si = 0; si < 3; ++si) {
         const int s = strides[si];
-        const int n = 640 / s;              // 80 / 40 / 20
+        const int n = imgsz / s;
         for (int y = 0; y < n; ++y) {
             for (int x = 0; x < n; ++x) {
                 xy[idx][0] = static_cast<float>(x) + 0.5f;   // 格子单位
@@ -21,12 +30,16 @@ AnchorTable::AnchorTable() {
             }
         }
     }
-    // idx 必须恰好等于 8400
+    // idx 必须恰好等于 num
 }
 
-const AnchorTable& anchors() {
-    static const AnchorTable t;
-    return t;
+const AnchorTable& anchors(int imgsz) {
+    // 每种尺寸只构造一次；解码在主循环里，不能每次重建 18 KB 的表。
+    static std::map<int, AnchorTable> cache;
+    auto it = cache.find(imgsz);
+    if (it == cache.end())
+        it = cache.emplace(imgsz, AnchorTable(imgsz)).first;
+    return it->second;
 }
 
 // DFL: 16 bin softmax 加权求和（数值稳定版），返回格子单位的距离
@@ -49,12 +62,13 @@ void decode(const float* raw_box, const float* cls_sig,
             std::vector<Detection>& detections,
             int* out_num_candidates) {
     detections.clear();
-    const AnchorTable& A = anchors();
-    const float scale_to_img = static_cast<float>(imgsz) / 640.0f;  // imgsz 非 640 时用
+    const AnchorTable& A = anchors(imgsz);
+    const int N = A.num;   // 8400 (640) 或 18900 (960)
+    const float scale_to_img = 1.0f;   // ★ 输出坐标已经是 imgsz 尺度，不需要再缩放
 
     // 索引访问：兼容 (C,N) 与 (N,C) 两种布局
     auto box_at = [&](int a, int c) -> float {
-        return box_nhwc ? raw_box[a * 64 + c] : raw_box[c * kNumAnchors + a];
+        return box_nhwc ? raw_box[a * 64 + c] : raw_box[(size_t)c * N + a];
     };
 
     std::vector<Detection> cand;
@@ -63,17 +77,17 @@ void decode(const float* raw_box, const float* cls_sig,
     // ---- 第一步：按类别外循环求每个 anchor 的最大类别 ----
     // 关键：cls 若是 (80,8400) 布局，按 anchor 遍历会跨 80 个 33.6KB 的块 → cache 全废。
     // 改成「类别在外、anchor 在内」后内层是连续地址，实测解码从 3.19ms 降到 ~0.9ms。
-    std::vector<float> best(kNumAnchors, -1.f);
-    std::vector<int> best_c(kNumAnchors, 0);
+    std::vector<float> best(N, -1.f);
+    std::vector<int> best_c(N, 0);
     for (int c = 0; c < kNumClasses; ++c) {
-        const float* row = cls_nhwc ? nullptr : cls_sig + static_cast<size_t>(c) * kNumAnchors;
-        for (int a = 0; a < kNumAnchors; ++a) {
+        const float* row = cls_nhwc ? nullptr : cls_sig + static_cast<size_t>(c) * N;
+        for (int a = 0; a < N; ++a) {
             const float v = cls_nhwc ? cls_sig[a * kNumClasses + c] : row[a];
             if (v > best[a]) { best[a] = v; best_c[a] = c; }
         }
     }
 
-    for (int a = 0; a < kNumAnchors; ++a) {
+    for (int a = 0; a < N; ++a) {
         if (best[a] < conf_threshold) continue;
 
         // 第二步：只对通过阈值的 anchor 做 DFL 解码（8400 次 softmax 太浪费）
