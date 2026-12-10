@@ -40,7 +40,33 @@ ConditionPathExistsGlob=/dev/snd/pcmC*D*c
 # 全走耳机口，板载喇叭完全不出声，而 aplay 照样返回 0（TROUBLESHOOTING 第 49 条）。
 # 音量：PCM 上限 192（0 dB），原先写的 200 会被钳到满档，实测非常吵；
 # 160 ≈ −13.5 dB 配 Output 28 是室内正常音量。要改只改这里和 voice_start.sh 两处。
-ExecStartPre=/bin/sh -c 'amixer -c 2 cset numid=16 on >/dev/null 2>&1; amixer -c 2 sset Speaker on >/dev/null 2>&1; amixer -c 2 sset PCM 160 >/dev/null 2>&1; amixer -c 2 sset "Output 1" 28 >/dev/null 2>&1; amixer -c 2 sset "Output 2" 28 >/dev/null 2>&1'
+#
+# ★ 2026-12-10 修了两个会**让服务永远起不来**的错：
+#
+#   ① 声卡号写死 `-c 2`，但 card 2 现在是 `rockchiphdmiin`（HDMI 输入），
+#      真正的音频 codec ES8388 是 **card 1**。于是 `amixer -c 2 sset Speaker`
+#      返回 1（"Unable to find simple control"）。
+#      声卡编号取决于驱动 probe 顺序，跟视频节点一样会变 —— 不能用编号。
+#      彻底的做法是先查卡名再选：见下面的 shell 片段。
+#
+#   ② 这一行**没有 `-` 前缀**，所以 amixer 返回 1 就让整个 unit 中止启动，
+#      配上 `Restart=on-failure` + `RestartSec=5` → **每 5 秒重启一次**。
+#      实测 NRestarts 涨到 693，journal 里全是 "Failed to start"。
+#      另一条 ExecStartPre 有 `-` 前缀所以失败被忽略，两条同样写法的命令
+#      行为天差地别，很容易看漏。
+#
+#      教训：`ExecStartPre` 里做"尽力而为"的硬件初始化，一律加 `-` 前缀
+#      并把错误重定向到 /dev/null；只有"必须成功才能继续"的前置条件才不加。
+#
+#   下面是修好的版本：先按卡名找 ES8388 的编号（找不到就跳过），
+#   整条命令永远返回 0。
+#
+#   ★ 用独立的 shell 脚本而不是一行内联：systemd 的 unit 文件里
+#     `\"` `\$` 这类转义会被 systemd 自己先处理一遍（journal 里会报
+#     "Ignoring unknown escape sequences"），内联 awk 里的引号几乎必踩。
+#     把逻辑放进 /root/vgw_mixer_init.sh，unit 里只留一行调用，
+#     既避开转义地狱，也方便单独手工调试。
+ExecStartPre=-/root/vgw_mixer_init.sh
 Type=simple
 ExecStart=/root/voice_gateway
 
@@ -59,8 +85,17 @@ Environment=LANG=C.UTF-8
 # ALSA 设备号可配，默认即本机原值。换板子 / 换 USB 声卡时改这两行，
 # 不要改代码：hw:0,0 是本机"摄像头麦克风是 card0"的枚举结果，别人板上几乎不同。
 # 查法：arecord -l（采集）、aplay -l（播放）
-Environment=VGW_MIC_DEV=hw:0,0
-Environment=VGW_SPK_DEV=hw:2,0
+#
+# ★ 2026-12-10 实测：这里的默认值在这块板子上**是错的**，导致播报静默失败。
+#   现状：arecord -l → card 1 (ES8388) / card 2 (hdmiin) / card 5 (USB Webcam)
+#         aplay -l   → 只有 pcmC0D0p / pcmC1D0p / pcmC3D0p / pcmC4D0p
+#   所以：
+#     · 麦克风是 **card 5**（USB Webcam 自带），hw:0,0 不存在
+#     · 扬声器是 **card 1**（ES8388 耳机口），hw:2,0 现在是 hdmiin（没有播放节点）
+#   声卡编号随 USB 枚举顺序变化，跟 /dev/videoNN 一样不稳。
+#   这里改成实测可用值；换板子/插拔 USB 后要重新用 arecord -l / aplay -l 确认。
+Environment=VGW_MIC_DEV=hw:5,0
+Environment=VGW_SPK_DEV=hw:1,0
 
 # --- 启动前清理残留 ---
 # 上次没死干净的 ASR 会继续霸占 /dev/snd/pcmC0D0c，新实例只会 exit 255 然后无限重启。

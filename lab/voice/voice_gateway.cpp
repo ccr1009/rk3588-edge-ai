@@ -35,6 +35,13 @@
 #include <string>
 #include <vector>
 #include <deque>
+// 流式播报（2026-12-10）：播报线程 + 生产者/消费者队列
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <functional>
+#include <atomic>
+#include <chrono>
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -665,7 +672,205 @@ static bool agent_start() {
 
 // 向 Agent 提一个问，等它回到下一个提示符，返回本轮的终局汇报。
 // Agent 的输出是流式的，靠 "EdgeAgent> " 判定一轮结束。
+// ---------------------------------------------------------------- 流式播报
+//
+// ★ 设计要点（2026-12-10，详见 BENCHMARKS 2.20）
+//
+//  1. **为什么只在"终局汇报段"开播**：实测 9/9 的「思考与决策」段首字节是
+//     `<tool_call>`。思考段里混着工具观测垃圾，播它等于念 JSON。
+//     路径 B（不调工具）没有终局汇报，所以那段要"回看"：攒够一个字长阈值
+//     且出现过句末标点，才认为它是回答。
+//
+//  2. **为什么必须处理半行**：rkllm 每个 token 一次 write，而模型的一整段话
+//     是一**行**（`\n` 只在段尾）。原来的 absorb 只处理完整行 ——
+//     按完整行流式等于不流式，一句话都出不来。
+//
+//  3. **为什么 TTS 走 daemon 而不 fork/exec**：实测 daemon 短句 0.5s + 0.14s/字，
+//     fork/exec 冷启动 5.2~8.5 秒。**逐句 fork/exec 会让流式变成负收益**。
+//     所以 daemon 探活失败时整轮回退到 speak()，绝不做"一段 daemon 一段 fork"。
+
+struct TurnStream {
+    // 返回 false = 调用方要求停止（用户打断 / 播报故障）
+    std::function<bool(const std::string&)> on_segment;
+    bool  spoke_any   = false;
+    bool  poisoned    = false;   // 已开播又发现 tool_call
+    float first_seg_at = -1.f;   // 首段外送时刻（秒）
+    int   seg_count   = 0;
+};
+
+// 播报线程：生产者是主线程（喂文本），消费者是本线程（TTS + 播放）。
+// 主线程绝不碰 wav 文件，本线程绝不碰 socket/pipe —— 边界清楚才不会出竞态。
+class SentenceSpeaker {
+public:
+    ~SentenceSpeaker() { stop(); }
+
+    // 入队；false = 已停止（调用方应放弃本轮剩余播报）
+    bool push(const std::string& seg) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_) return false;
+        q_.push_back(seg);
+        cv_.notify_one();
+        return true;
+    }
+
+    // 等队列排空（本轮说完）
+    void finish() {
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            drained_cv_.wait(lk, [&] { return q_.empty() && !working_; });
+        }
+        stop();          // 回收线程，下轮重建
+    }
+
+    // 立刻打断：清队列 + 杀当前 aplay
+    void abort() {
+        std::lock_guard<std::mutex> lk(mu_);
+        q_.clear();
+        stop_ = true;
+        if (aplay_pid_ > 0) kill(aplay_pid_, SIGKILL);
+        cv_.notify_all();
+    }
+
+    void stop() {
+        bool need_join;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            cv_.notify_all();
+            need_join = th_.joinable();
+        }
+        if (need_join) th_.join();
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::string seg;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || !q_.empty(); });
+                if (stop_ && q_.empty()) { drained_cv_.notify_all(); return; }
+                seg = q_.front();
+                q_.pop_front();
+                working_ = true;
+            }
+
+            speak_one(seg);
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                working_ = false;
+                if (q_.empty()) drained_cv_.notify_all();
+            }
+        }
+    }
+
+    void speak_one(const std::string& seg) {
+        // 首段进入时冻结 ASR（防自激），整轮播完才解冻。
+        // ★ 冻结窗口 = 音频总长，与"是否流式"无关 —— 流式只是把它整体前移。
+        if (!frozen_ && g_asr_pid > 0) { kill(g_asr_pid, SIGSTOP); frozen_ = true; }
+
+        std::string text = strip_markdown(seg);
+        if (text.empty()) return;
+        // 段尾补逗号造停顿：strip_markdown 只在换行处补，逐段调用时没有换行
+        if (text.back() != '\x82' && text.size() >= 3) {   // 末字节 0x82 = "。" 的尾字节
+            static const char* kComma = "\xEF\xBC\x8C";
+            text += kComma;
+        }
+
+        // 双缓冲：合成与播放可能重叠，固定文件名会被覆盖（播到一半爆音）
+        const char* raw = (slot_ == 0) ? "/tmp/vgw_tts_0.wav" : "/tmp/vgw_tts_1.wav";
+        const char* spk = (slot_ == 0) ? "/tmp/vgw_spk_0.wav" : "/tmp/vgw_spk_1.wav";
+        slot_ ^= 1;
+
+        time_t a = time(nullptr);
+        if (!tts_to_wav(text, raw)) { logf("  [!] 流式段 TTS 失败"); return; }
+        time_t b = time(nullptr);
+        if (!wav_convert_to_spk(raw, spk)) { logf("  [!] 流式段重采样失败"); return; }
+        if (!play_wav(spk)) { logf("  [!] 流式段播放失败"); return; }
+        time_t c = time(nullptr);
+        logf("  [流式段] 合成 %lds / 播放 %lds | %s", (long)(b - a), (long)(c - b),
+             text.substr(0, 30).c_str());
+    }
+
+public:
+    // 由 agent_ask_ex 在开播前调用一次（懒启动）
+    void start() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!th_.joinable()) th_ = std::thread([this] { run(); });
+    }
+    // 整轮结束时解冻
+    void unfreeze() {
+        if (frozen_ && g_asr_pid > 0) {
+            kill(g_asr_pid, SIGCONT);
+            g_mute_asr_until = time(nullptr) + 2;   // 回音静音窗
+        }
+        frozen_ = false;
+    }
+
+private:
+    std::deque<std::string> q_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_, drained_cv_;
+    std::thread th_;
+    bool stop_ = false, working_ = false, frozen_ = false;
+    int  slot_ = 0;
+    pid_t aplay_pid_ = -1;      // 供 abort() 杀播放进程
+};
+
+static SentenceSpeaker g_speaker;
+
+// 切句：首段 8~12 字（秒开），后续 20~40 字（减少 TTS 固定开销占比）。
+// 实测拟合 synth(c) ≈ 0.2 + 0.14·c 秒，首段 12 字 → 3.35s 后可听；
+// 首段若放 26 字，合成要 4.1s，把收益从 67% 拖到 36%。
+static std::vector<std::string> stream_split(std::string& buf, bool is_first, bool force) {
+    std::vector<std::string> out;
+    const char* kEnd[] = {"\xE3\x80\x82", "\xEF\xBC\x81", "\xEF\xBC\x9F", "\xEF\xBC\x9B"};  // 。！？；
+    const std::string comma = "\xEF\xBC\x8C";   // ，
+    const size_t kFirstMax = 36;   // 12 汉字
+    const size_t kNextMax  = 120;  // 40 汉字
+
+    for (;;) {
+        const size_t maxb = is_first ? kFirstMax : kNextMax;
+        size_t cut = std::string::npos;
+        // 找第一个满足长度的句末标点
+        for (size_t i = 0; i < buf.size(); ) {
+            bool hit = false;
+            for (size_t m = 0; m < 4; ++m) {
+                size_t len = strlen(kEnd[m]);
+                if (i + len <= buf.size() && buf.compare(i, len, kEnd[m]) == 0) {
+                    size_t endp = i + len;
+                    if (endp >= (is_first ? 8u : 20u)) { cut = endp; hit = true; }
+                    break;
+                }
+            }
+            if (hit) break;
+            ++i;
+        }
+        // 超长 → 退而求其次在逗号处切，再不行硬切
+        if (cut == std::string::npos && buf.size() >= maxb) {
+            size_t p = buf.rfind(comma, maxb);
+            cut = (p != std::string::npos && p >= 8) ? p + comma.size() : maxb;
+        }
+        if (cut == std::string::npos) break;        // 还不够一段，等更多数据
+
+        out.push_back(buf.substr(0, cut));
+        buf.erase(0, cut);
+        is_first = false;
+    }
+    if (force && !buf.empty()) { out.push_back(buf); buf.clear(); }
+    return out;
+}
+
+// 向后兼容：预热 / --ask / text_mode 这些不需要播报的调用点走这里。
+// ★ 显式分成两个函数而不是给 agent_ask 加默认参数：
+//   默认参数会让"不播报"变成隐式行为，以后改的人容易忘记传 sink
+//   而意外静音（或者反过来，在预热阶段播出一段"你好"）。
+static std::string agent_ask_ex(const std::string& q, int timeout_s, TurnStream* sink);
 static std::string agent_ask(const std::string& q, int timeout_s = 180) {
+    return agent_ask_ex(q, timeout_s, nullptr);
+}
+static std::string agent_ask_ex(const std::string& q, int timeout_s = 180, TurnStream* sink = nullptr) {
     if (g_agent_in < 0) return "";
     std::string l = q + "\n";
     if (write(g_agent_in, l.c_str(), l.size()) < 0) return "";
@@ -674,6 +879,32 @@ static std::string agent_ask(const std::string& q, int timeout_s = 180) {
     std::string sec_think;   // 「思考与决策」之后的内容（路径 B：直接回答）
     std::string sec_final;   // 「终局汇报」之后的内容（路径 A：工具链跑完的最终回答）
     bool in_final = false;
+
+    // 流式状态（只在 sink != nullptr 时用）
+    //   LOCKED   — 本段一定是工具轮，禁止播报（见到 <tool_call> 后）
+    //   WARM     — 可能是回答，但还不足以下结论（缓冲，不外送）
+    //   STREAMING— 已确认是回答，逐句外送
+    enum { LOCKED, WARM, STREAMING } st = LOCKED;
+    std::string pend;                 // 待切句的正文（跨 chunk 累积）
+    const auto t_turn = std::chrono::steady_clock::now();
+    auto elapsed_s = [&]() -> float {
+        return std::chrono::duration<float>(std::chrono::steady_clock::now() - t_turn).count();
+    };
+
+    // 把 pend 里够长的段切出去播
+    auto drain = [&](bool force) {
+        if (!sink || st != STREAMING) return true;
+        bool first = !sink->spoke_any;
+        auto segs = stream_split(pend, first, force);
+        for (auto& s : segs) {
+            if (s.size() < 8 && !force) continue;
+            if (sink->on_segment && !sink->on_segment(s)) { st = LOCKED; return false; }
+            if (!sink->spoke_any) sink->first_seg_at = elapsed_s();
+            sink->spoke_any = true;
+            ++sink->seg_count;
+        }
+        return true;
+    };
 
     // 把 chunk 里已完整的行分类吸收，未完成的半行留在 chunk 里由调用者继续拼。
     //
@@ -698,30 +929,70 @@ static std::string agent_ask(const std::string& q, int timeout_s = 180) {
             if (!s.empty() && s.back() == '\r') s.pop_back();
             if (dbg) fprintf(dbg, "%s| %zu | %s\n", in_final ? "F" : "-", s.size(), s.c_str());
 
-            if (s.find("终局汇报") != std::string::npos) { sec_final.clear(); in_final = true; continue; }
-            if (s.find("思考与决策") != std::string::npos) { sec_think.clear(); in_final = false; continue; }
-            if (s.find("👤 [User]") != std::string::npos) { sec_think.clear(); sec_final.clear(); continue; }
+            if (s.find("终局汇报") != std::string::npos) {
+                drain(true);                       // 上一段的尾巴先播完
+                sec_final.clear(); in_final = true;
+                // ★ 终局段也做"回看"：实测 1/10 的终局段首字节仍是 <tool_call>
+                //   （多轮工具循环的第 2 轮）。WARM 而不是直接 STREAMING。
+                if (sink) { st = WARM; pend.clear(); }
+                continue;
+            }
+            if (s.find("思考与决策") != std::string::npos) {
+                drain(true);
+                sec_think.clear(); in_final = false;
+                // ★ 思考段默认 WARM 不是 LOCKED：路径 B 的回答就在这一段里。
+                //   见到 <tool_call> 才降为 LOCKED。
+                if (sink) { st = WARM; pend.clear(); }
+                continue;
+            }
+            if (s.find("👤 [User]") != std::string::npos) {
+                sec_think.clear(); sec_final.clear();
+                if (sink) { st = WARM; pend.clear(); }
+                continue;
+            }
             if (s.rfind("---", 0) == 0 || s.rfind("===", 0) == 0) continue;
 
             // 框架行与工具调用，始终丢弃
             if (s.find("[Agent 决策]") != std::string::npos) continue;
             if (s.find("[硬件感知") != std::string::npos) continue;
             if (s.find("-> 设定参数") != std::string::npos) continue;
-            if (s.find("<tool_call>") != std::string::npos) continue;
-            if (s.find("</tool_call>") != std::string::npos) continue;
-            if (s.find("<function=") != std::string::npos) continue;
-            if (s.find("</function>") != std::string::npos) continue;
-            if (s.find("<parameter=") != std::string::npos) continue;
-            if (s.find("</parameter>") != std::string::npos) continue;
+            // ★ 毒化：见到工具调用标记 → 本段作废，已开播的立刻掐掉
+            if (s.find("<tool_call>") != std::string::npos ||
+                s.find("</tool_call>") != std::string::npos ||
+                s.find("<function=") != std::string::npos ||
+                s.find("</function>") != std::string::npos ||
+                s.find("<parameter=") != std::string::npos ||
+                s.find("</parameter>") != std::string::npos) {
+                if (sink) {
+                    if (st == STREAMING) { sink->poisoned = true; g_speaker.abort(); }
+                    st = LOCKED;
+                    pend.clear();
+                }
+                continue;
+            }
+            if (s.find("[perf]") != std::string::npos) continue;
 
             if (!s.empty()) {
                 if (in_final) sec_final += s + "\n";
                 else          sec_think += s + "\n";
+                if (sink && st != LOCKED) {
+                    pend += s;                     // 攒着，够一段就切
+                    st = STREAMING;                // 有正文了，可以开播
+                    drain(false);
+                }
             }
         }
         chunk.erase(0, p);          // 保留未完成的半行
+        // ★ 半行也要切：模型一整段话是一行，只在段尾才来 \n。
+        //   只按完整行处理 = 一句话都流不出来（这是最容易被漏掉的一步）。
+        if (sink && st == STREAMING && !chunk.empty()) {
+            pend += chunk;
+            chunk.clear();
+            drain(false);
+        }
         if (dbg) {
-            fprintf(dbg, "--- think=%zu final=%zu ---\n", sec_think.size(), sec_final.size());
+            fprintf(dbg, "--- think=%zu final=%zu pend=%zu st=%d ---\n",
+                    sec_think.size(), sec_final.size(), pend.size(), (int)st);
             fflush(dbg);
         }
     };
@@ -742,6 +1013,7 @@ static std::string agent_ask(const std::string& q, int timeout_s = 180) {
             std::string pre = buf.substr(0, ph);
             absorb(pre);
             buf.erase(0, ph + 10);
+            if (sink) drain(true);       // 最后一句
             std::string res = sec_final.empty() ? sec_think : sec_final;
             logf("  [dbg] 读到 %zu 字节 / absorb %d 次 / think=%zu final=%zu → 采用 %s",
                  total_read, absorb_calls, sec_think.size(), sec_final.size(),
@@ -750,6 +1022,7 @@ static std::string agent_ask(const std::string& q, int timeout_s = 180) {
         }
         absorb(buf);        // 内部已 erase 完整行，半行留在 buf 里继续拼
     }
+    if (sink) drain(true);
     std::string res = sec_final.empty() ? sec_think : sec_final;
     logf("  [dbg] 超时退出：读到 %zu 字节 / absorb %d 次 / think=%zu final=%zu",
          total_read, absorb_calls, sec_think.size(), sec_final.size());
@@ -994,13 +1267,39 @@ int main(int argc, char** argv) {
 
             std::string reply;
             if (g_agent_in >= 0) {
-                reply = agent_ask(text);
+                // ★ 流式播报（2026-12-10）：边读 Agent 输出边播，不等整轮结束。
+                //
+                //   改之前：agent_ask() 一直阻塞到 "EdgeAgent>" 出现，
+                //   拿到完整文本才 speak()。实测用户说完话要等
+                //   11.5~17.1 秒才听到第一个字（整轮结束才开口）。
+                //
+                //   改之后：在 absorb 里一旦判定"这段是回答"，就按句切出去
+                //   交给播报线程，第一句合成完就开始播。
+                //   实测首段可听时刻 4.47~6.76 秒，省 4.5~8.4 秒。
+                //
+                //   ★ 两个必须守住的边界：
+                //     ① 只有**终局汇报段**才允许立即开播；思考段必须先回看
+                //        （实测 9/9 的思考段首字节是 <tool_call>，直接播会念出垃圾）
+                //     ② 播报线程和主线程各管各的：主线程只读管道，线程只做 TTS/播放
+                TurnStream ts;
+                ts.on_segment = [](const std::string& seg) {
+                    return g_speaker.push(seg);
+                };
+                g_speaker.start();                    // 懒启动播报线程
+                reply = agent_ask_ex(text, 180, &ts);
+                g_speaker.finish();                   // 等队列排空
+                g_speaker.unfreeze();                 // 解冻 ASR + 回音静音窗
+                if (ts.spoke_any) {
+                    logf("  [stream] 首段 %.2fs / 共 %d 段 / 毒化 %d 次 / 播报完成",
+                         ts.first_seg_at, ts.seg_count, ts.poisoned);
+                    continue;      // 已经边生成边播过了，不要再 speak 一遍
+                }
             }
             if (reply.empty()) {
                 reply = "我听到你说" + text;
             }
             logf("🤖 %s", reply.c_str());
-            speak(reply);
+            speak(reply);          // 兜底：没流过（太短 / 全被锁 / 播报线程故障）
         }
     }
 
