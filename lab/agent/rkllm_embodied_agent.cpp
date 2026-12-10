@@ -1508,6 +1508,121 @@ static std::string agent_class_alias(const std::string& cn) {
     return "";
 }
 
+
+// -------------------------------------------------------------
+// 工具 10: 读视觉检测列表（9000 端口）
+//
+// 为什么不直接上 VLM：
+//   VLM（Qwen3.5-2B + 668MB 视觉编码器）单次推理要 1.5~2 秒、
+//   额外占 668MB IOVA，而 9000 端口**本来就有** YOLO 的检测结果，
+//   读一个 TCP 包只要几毫秒。
+//
+//   用户问"画面里有什么"，YOLO 的检测列表已经能答 80%。
+//   VLM 的价值在"那个蓝色的东西是什么"这种开放词汇问题，
+//   但那要另外的工程（见 docs/tech_notes/VLM_FEASIBILITY.md）。
+// -------------------------------------------------------------
+static std::string tool_get_vision_objects(int max_age_ms = 500) {
+    // 协议常量（与 lab/vision/edgevision_gateway.cpp 一致）
+    const size_t FRAME = 248;
+    const int MAX_BOX = 10;
+
+    static const char* kCoco[] = {
+        "person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light",
+        "fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow",
+        "elephant","bear","zebra","giraffe","backpack","umbrella","handbag","tie","suitcase","frisbee",
+        "skis","snowboard","sports ball","kite","baseball bat","baseball glove","skateboard","surfboard",
+        "tennis racket","bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple",
+        "sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake","chair","couch",
+        "potted plant","bed","dining table","toilet","tv","laptop","mouse","remote","keyboard",
+        "cell phone","microwave","oven","toaster","sink","refrigerator","book","clock","vase",
+        "scissors","teddy bear","hair drier","toothbrush"
+    };
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return "[{\"success\": false, \"error\": \"socket 创建失败\"}]";
+
+    // 短超时：这个工具是"顺手看一眼"，不能把一轮拖住
+    struct timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = max_age_ms * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(9000);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+    if (connect(fd, (sockaddr*)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return "[{\"success\": false, \"error\": \"edgevision_offline\", "
+               "\"note\": \"9000 端口连不上，说明视觉检测服务没在跑。"
+               "先用 control_service 启动 gateway 或 gimbal。\"}]";
+    }
+
+    // 读一帧（248 字节定长）
+    unsigned char buf[FRAME];
+    size_t got = 0;
+    while (got < FRAME) {
+        ssize_t r = read(fd, buf + got, FRAME - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+
+    if (got < FRAME) {
+        return "[{\"success\": false, \"error\": \"no_frame\", "
+               "\"note\": \"连上了但没读到完整帧，视觉服务可能在启动中。\"}]";
+    }
+
+    uint32_t frame_id = 0, n_box = 0;
+    memcpy(&frame_id, buf, 4);
+    memcpy(&n_box, buf + 4, 4);
+    if (n_box > (uint32_t)MAX_BOX) n_box = MAX_BOX;
+
+    std::stringstream ss;
+    ss << "[{\"success\": true, \"frame_id\": " << frame_id
+       << ", \"count\": " << n_box << ", \"objects\": [";
+
+    for (uint32_t i = 0; i < n_box; ++i) {
+        int32_t cls = 0;
+        float score = 0, x = 0, y = 0, w = 0, h = 0;
+        const unsigned char* p = buf + 8 + i * 24;
+        memcpy(&cls, p, 4);
+        memcpy(&score, p + 4, 4);
+        memcpy(&x, p + 8, 4);
+        memcpy(&y, p + 12, 4);
+        memcpy(&w, p + 16, 4);
+        memcpy(&h, p + 20, 4);
+
+        // 中文名（TTS 要念，不能出现 "cell phone"）
+        std::string cn = (cls >= 0 && cls < 80) ? kCoco[cls] : "unknown";
+        if (cn == "person") cn = "人";
+        else if (cn == "car") cn = "车";
+        else if (cn == "truck") cn = "卡车";
+        else if (cn == "bus") cn = "公交";
+        else if (cn == "bicycle") cn = "自行车";
+        else if (cn == "motorcycle") cn = "摩托车";
+        else if (cn == "cup") cn = "杯子";
+        else if (cn == "bottle") cn = "瓶子";
+        else if (cn == "chair") cn = "椅子";
+        else if (cn == "cell phone") cn = "手机";
+        else if (cn == "dining table") cn = "桌子";
+        else if (cn == "couch") cn = "沙发";
+        else if (cn == "laptop") cn = "笔记本";
+        else if (cn == "book") cn = "书";
+
+        if (i) ss << ", ";
+        ss << "{\"class\": \"" << cn << "\", \"score\": " << score
+           << ", \"x\": " << (int)x << ", \"y\": " << (int)y
+           << ", \"w\": " << (int)w << ", \"h\": " << (int)h << "}";
+    }
+    ss << "], \"note\": \"这是 YOLOv8n 在 640 输入下的检测结果，"
+          "只覆盖 COCO 80 类。画面里的小物体（水杯、手机）经常检不出。\"}]";
+
+    return ss.str();
+}
+
 std::string tool_control_gimbal(const std::string& action, const std::string& target) {
     std::string a = action;
     while (!a.empty() && (a.back() == '\n' || a.back() == ' ')) a.pop_back();
@@ -1832,6 +1947,8 @@ bool dispatch_all_tool_calls(const std::string& model_output, std::string& combi
             }
         } else if (tool_name == "get_gimbal_status") {
             obs = gimbal_probe();
+        } else if (tool_name == "get_vision_objects") {
+            obs = tool_get_vision_objects();
         } else if (tool_name == "control_gimbal") {
             std::cout << "   -> 设定参数: action = " << param_action_str
                       << ", target = " << param_target << std::endl;
@@ -2707,16 +2824,11 @@ int main(int argc, char** argv) {
     RKLLMParam param = rkllm_createDefaultParam();
     param.model_path = "qwen3.5-2b_w8a8_rk3588.rkllm";
     // ★ 2026-12-10：512 -> 192。
-    //   实测每 token 稳定 ~100ms（约 10 tok/s）。这个速度与 NPU 频率无关 ——
-    //   NPU 已经跑在 1GHz 满频（available 300M~1G，cur=1G），
-    //   CPU 是 performance governor（A76 2.3GHz），DDR 2112MHz。
-    //   **没有调频空间了**，decode 阶段就是这么快。
-    //
-    //   512 tok 意味着 **51 秒上限**，而今天全部实测样本长尾只到 191 tok
-    //   （中位数约 70）。这是 2.7 倍的最坏情况浪费。
-    //   语音交互场景下"偶尔等 51 秒"不可接受，上限必须收紧。
-    //
-    //   192 = 19 秒上限，覆盖实测全部样本。
+    //   实测每 token 稳定 ~100ms（10 tok/s，与 NPU 1GHz 满频无关，
+    //   是 decode 阶段的固有成本）。512 tok = **51 秒上限**，
+    //   而今天所有实测样本长尾只到 191 tok（中位数约 70）。
+    //   降 192 = 19 秒上限，覆盖全部实测样本，砍掉 2.7 倍的最坏情况浪费。
+    //   语音场景下"偶尔等 51 秒"是不可接受的，这个上限必须收紧。
     param.max_new_tokens = 192;
     // task-6: 多步研判一轮会回填 3~4 个工具 Observation(事件列表可达 1.5KB),
     // 2048 上下文直接把终局汇报挤爆(The context is not enough!), 提到 8192 (模型头上限 16384)
@@ -2988,6 +3100,17 @@ int main(int argc, char** argv) {
               }
             },
             "required": ["name", "action"]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "get_vision_objects",
+          "description": "读取视觉检测服务当前画面里的目标列表（COCO 80 类）。返回每个目标的类别、置信度、像素坐标。用于回答'画面里有什么''有几个''在哪'这类问题。注意：只覆盖 COCO 80 类，小物体（水杯、手机）经常检不出",
+          "parameters": {
+            "type": "object",
+            "properties": {}
           }
         }
       },
