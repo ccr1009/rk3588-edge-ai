@@ -1,6 +1,6 @@
 # Agent 工具清单与设计取舍
 
-> 9 个硬件工具的契约：**模型看到什么、参数怎么传、返回什么结构、失败长什么样**。
+> 10 个硬件工具的契约：**模型看到什么、参数怎么传、返回什么结构、失败长什么样**。
 > 面试常问「你的工具怎么设计的、模型为什么会误用」——这份就是答案。
 >
 > 相关：[ARCHITECTURE.md](../ARCHITECTURE.md) ｜ [TROUBLESHOOTING.md](../TROUBLESHOOTING.md) 第 19/20/23/28 条
@@ -20,6 +20,7 @@
 | `control_service` | `name` + `action` (enum) | 启停板载子系统：看板(:8090) / 推流(:9000) / 巡检守护 / **语音网关自身** / **云台(:9101)** | ✅ **操作系统服务** |
 | `get_gimbal_status` | 无 | 云台四态（alive/degraded/stopped/unplugged）+ pan/tilt + 追踪类别 + 拒绝原因 | ❌ 只读 |
 | `control_gimbal` | `action` + `target` | 追某类（track）/ 冻结（hold）/ 回启动姿态（home）/ 指角度（point） | ✅ **写硬件（舵机）** |
+| `get_vision_objects` | 无 | 读 9000 端口当前帧的检测列表（中文类别 + 置信度 + 像素坐标）。**和 `get_vision_telemetry` 的区别**：后者带新鲜度/网关状态，前者只给"画面里有什么"，更省 token |
 
 **只有 3 个写操作**（`control_led` 写 LED、`control_gimbal` 写舵机、`control_service` 操作系统服务），其余只读——这是刻意的：
 Agent 的主要价值是"研判 + 在明确指令下执行单一动作"，不是让它自由操作硬件。
