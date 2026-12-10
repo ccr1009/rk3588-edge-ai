@@ -42,6 +42,13 @@ inline int anchors_for(int imgsz) {
     return a * a + b * b + c * c;
 }
 
+// 非正方形输入（如 832x480，贴着 16:9 减少补边）——
+// 计算量 399360 vs 640x640 的 409600（0.97 倍），
+// 但有效像素 389376 vs 230400（1.69 倍）。
+inline int anchors_for_wh(int w, int h) {
+    return (w / 8) * (h / 8) + (w / 16) * (h / 16) + (w / 32) * (h / 32);
+}
+
 // 预计算 anchor（格子单位）与 stride，**按 imgsz 缓存**，进程内每种尺寸初始化一次。
 //
 // 为什么用函数内 static map 而不是全局数组：
@@ -53,9 +60,11 @@ struct AnchorTable {
     std::vector<float> stride;
     int num = 0;
     explicit AnchorTable(int imgsz);
+    AnchorTable(int w, int h);
 };
 
 const AnchorTable& anchors(int imgsz);
+const AnchorTable& anchors_wh(int w, int h);
 
 /**
  * @param raw_box   (64,N) 或 (N,64)
@@ -67,6 +76,14 @@ const AnchorTable& anchors(int imgsz);
 void decode(const float* raw_box, const float* cls_sig,
             bool box_nhwc, bool cls_nhwc,
             int imgsz,
+            float conf_threshold, float nms_threshold,
+            std::vector<Detection>& detections,
+            int* out_num_candidates = nullptr);
+
+// 非正方形版本
+void decode(const float* raw_box, const float* cls_sig,
+            bool box_nhwc, bool cls_nhwc,
+            int img_w, int img_h,
             float conf_threshold, float nms_threshold,
             std::vector<Detection>& detections,
             int* out_num_candidates = nullptr);

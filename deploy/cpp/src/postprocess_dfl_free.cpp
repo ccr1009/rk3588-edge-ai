@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <utility>
 #include <array>
 
 namespace dflfree {
@@ -42,6 +43,36 @@ const AnchorTable& anchors(int imgsz) {
     return it->second;
 }
 
+// 非正方形（832x480 等）：网格是 (W/s) x (H/s)，不再是 n x n
+AnchorTable::AnchorTable(int w, int h) {
+    const int strides[3] = {8, 16, 32};
+    num = anchors_for_wh(w, h);
+    xy.resize(num);
+    stride.resize(num);
+    int idx = 0;
+    for (int si = 0; si < 3; ++si) {
+        const int s = strides[si];
+        const int nx = w / s, ny = h / s;
+        for (int y = 0; y < ny; ++y) {
+            for (int x = 0; x < nx; ++x) {
+                xy[idx][0] = static_cast<float>(x) + 0.5f;
+                xy[idx][1] = static_cast<float>(y) + 0.5f;
+                stride[idx] = static_cast<float>(s);
+                ++idx;
+            }
+        }
+    }
+}
+
+const AnchorTable& anchors_wh(int w, int h) {
+    static std::map<std::pair<int, int>, AnchorTable> cache;
+    auto key = std::make_pair(w, h);
+    auto it = cache.find(key);
+    if (it == cache.end())
+        it = cache.emplace(key, AnchorTable(w, h)).first;
+    return it->second;
+}
+
 // DFL: 16 bin softmax 加权求和（数值稳定版），返回格子单位的距离
 static inline float dfl_expect(const float* p, int n) {
     float m = p[0];
@@ -55,15 +86,14 @@ static inline float dfl_expect(const float* p, int n) {
     return acc / sum;
 }
 
-void decode(const float* raw_box, const float* cls_sig,
-            bool box_nhwc, bool cls_nhwc,
-            int imgsz,
-            float conf_threshold, float nms_threshold,
-            std::vector<Detection>& detections,
-            int* out_num_candidates) {
+static void decode_impl(const float* raw_box, const float* cls_sig,
+                        bool box_nhwc, bool cls_nhwc,
+                        const AnchorTable& A,
+                        float conf_threshold, float nms_threshold,
+                        std::vector<Detection>& detections,
+                        int* out_num_candidates) {
     detections.clear();
-    const AnchorTable& A = anchors(imgsz);
-    const int N = A.num;   // 8400 (640) 或 18900 (960)
+    const int N = A.num;   // 8400 (640) / 18900 (960) / 8190 (832x480)
     const float scale_to_img = 1.0f;   // ★ 输出坐标已经是 imgsz 尺度，不需要再缩放
 
     // 索引访问：兼容 (C,N) 与 (N,C) 两种布局
@@ -147,6 +177,26 @@ void decode(const float* raw_box, const float* cls_sig,
         if (kept.size() >= 300) break;   // 上限保护
     }
     detections.swap(kept);
+}
+
+void decode(const float* raw_box, const float* cls_sig,
+            bool box_nhwc, bool cls_nhwc,
+            int imgsz,
+            float conf_threshold, float nms_threshold,
+            std::vector<Detection>& detections,
+            int* out_num_candidates) {
+    decode_impl(raw_box, cls_sig, box_nhwc, cls_nhwc, anchors(imgsz),
+                conf_threshold, nms_threshold, detections, out_num_candidates);
+}
+
+void decode(const float* raw_box, const float* cls_sig,
+            bool box_nhwc, bool cls_nhwc,
+            int img_w, int img_h,
+            float conf_threshold, float nms_threshold,
+            std::vector<Detection>& detections,
+            int* out_num_candidates) {
+    decode_impl(raw_box, cls_sig, box_nhwc, cls_nhwc, anchors_wh(img_w, img_h),
+                conf_threshold, nms_threshold, detections, out_num_candidates);
 }
 
 }  // namespace dflfree
