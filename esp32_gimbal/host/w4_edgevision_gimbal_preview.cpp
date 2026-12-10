@@ -85,6 +85,7 @@
 #include <pthread.h>
 #include <csignal>
 #include <sys/select.h>
+#include <sys/stat.h>       /* stat/S_ISCHR：判断 dev_path 是不是字符设备（by-id 链接） */
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
@@ -3681,11 +3682,56 @@ int main(int argc, char* argv[]) {
 
     // ---- 摄像头 ----
     // 打开/预热都封在 open_camera() 里，内部对 MJPEG 断帧做了 try/catch 与计数。
-    bool is_video_file = (strncmp(dev_path, "/dev/video", 10) != 0);
+    //
+    // ★★ 判据必须认 /dev/v4l/by-id/ 下的符号链接（2026-12-10 实测踩到）
+    //
+    //   原来只认字面量前缀 "/dev/video"：
+    //       bool is_video_file = (strncmp(dev_path, "/dev/video", 10) != 0);
+    //   为了防 USB 枚举顺序变化，我们把 /etc/default/gimbal-tracker 里的
+    //   GIMBAL_CAM 改成了 by-id 稳定路径：
+    //       /dev/v4l/by-id/usb-HDI_Webcam_USB_..._video-index0
+    //   于是这个判据把它当成**视频文件**，走了 cap.open(dev_path) 那条分支 ——
+    //   而那条分支**没有 cap.set(1280x720)**，相机就停在驱动默认的 640x480。
+    //
+    //   后果（比"画面小"严重得多）：
+    //     · YOLO 输入仍然是 letterbox 到 640，但源只有 640x480，
+    //       人一走近就占满画面 → 检测框顶部出画 → top_cut 拒掉
+    //     · 死区/增益公式是按 1280x720 推导的（deadzone 0.025 × 1280 = 32px），
+    //       分辨率变了但归一化坐标不变，所以控制律本身没坏 —— 坏的是"目标进不来"
+    //     · 用户看到的就是「追踪不了了」，而 /status 只有一句
+    //       reject_reason=top_cut、state=NO_GOOD_TGT，很难联想到分辨率
+    //
+    //   修法：把"是不是摄像头"判得宽一点 —— 看它是不是**字符设备或指向字符设备
+    //   的符号链接**，而不是匹配路径前缀。这样 /dev/video83、by-id 链接、
+    //   将来 udev 生成的任何别名都能认出来。
+    auto is_capture_device = [](const char* p) -> bool {
+        struct stat st{};
+        if (stat(p, &st) != 0) return false;           // stat 会跟随符号链接
+        if (!S_ISCHR(st.st_mode)) return false;        // 不是字符设备 -> 一定是文件
+        return true;
+    };
+    bool is_video_file = !is_capture_device(dev_path);
+    if (is_video_file) {
+        fprintf(stderr, "[!] %s 不是字符设备，按视频文件方式打开（不会设置 1280x720）\n",
+                dev_path);
+    }
     cv::VideoCapture cap;
     if (!open_camera(cap, dev_path, is_video_file)) {
         return 1;   // 注意：这里退化为"开不了就退出"，因为它连设备都打不开，
                     // 和"能开但偶尔断帧"是两回事，后者由 cam_read() 兜住。
+    }
+
+    // ★ 回读实际分辨率并打日志：cap.set() 返回 true 不代表驱动接受了。
+    //   2026-12-10 就是因为没打这行，640x480 跑了很久才被发现。
+    if (!is_video_file) {
+        const int aw = (int)cap.get(cv::CAP_PROP_FRAME_WIDTH);
+        const int ah = (int)cap.get(cv::CAP_PROP_FRAME_HEIGHT);
+        printf("[+] 采集分辨率: %dx%d（期望 1280x720）%s\n", aw, ah,
+               (aw == 1280 && ah == 720) ? "" : "  ← 不符！控制律参数按 1280x720 标定");
+        if (aw != 1280 || ah != 720) {
+            fprintf(stderr, "[!] 分辨率不是 1280x720。死区/增益按 1280x720 推导，"
+                            "实际值不同会导致追踪手感异常。\n");
+        }
     }
 
     std::vector<rknn_output> outputs(io.n_output);
