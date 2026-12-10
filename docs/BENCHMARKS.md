@@ -2021,3 +2021,88 @@ hf download oliver0804/MiniCPM5-2B-RK3588-rkllm-w8a8 \
 **注意**：跑之前先 `pkill -9 rkllm_embodied_agent_p0` 并等 6 秒。
 两个 rkllm 进程虽然能共存（实测），但每个要 ~2.3 GB IOVA，
 4 GiB 的 IOMMU 跑不动三个。
+---
+
+### 2.19 Qwen3.5-2B 还能怎么优化（2026-12-10）
+
+决定继续用 Qwen3.5-2B 之后，把"能优化的都量一遍"。**结论：硬件侧没有空间了，
+唯一的杠杆是"少生成"和"收紧上限"。**
+
+#### 先把时间拆开（真实 agent 一轮，tracker 同时跑）
+
+| 阶段 | 实测 | 说明 |
+| :--- | ---: | :--- |
+| 预热（首轮 system prompt 编码） | **39 s** | 只在常驻进程启动时付一次 |
+| 之后每轮 prefill | 0.4~1.9 s | 16~175 tok，**KV 复用已生效** |
+| 之后每轮 generate | **1.6~20.8 s** | 16~191 tok @ ~10 tok/s，**时间主项** |
+
+关键：`voice_gateway` 是用**双向管道**让 agent 常驻的（`fork/exec` 只发生一次），
+所以那 39 秒不是每句话都付。之前误以为"每句 37 秒"是错的。
+
+#### 逐项排查：哪些参数能提速度
+
+| 项 | 实测 | 结论 |
+| :--- | :--- | :--- |
+| CPU governor | `performance`，A76 2.3 GHz / A55 1.8 GHz（满频） | **无空间** |
+| NPU 频率 | 1.0 GHz（available 300M~1G，当前 1G） | **无空间** |
+| DDR 频率 | 2112 MHz | **无空间** |
+| 云台 tracker 抢 NPU | 14.66 → 11.56 tok/s（Core0 占 26%） | 有代价但不可避免（云台要在跑） |
+| 贪心 vs 默认采样 | greedy 9.37 / default 10.36 tok/s | 默认采样反而**更快**，不改 |
+| `enable_thinking=false` | 37 tok → **256 tok**（更长！） | 反对直觉，**不能关** |
+| system prompt 加"简短"约束 | base 31 tok / sysnotink 62 tok | `tight` 版确实压到 8 tok，但**偶发失效** |
+| prompt cache（文件级） | save 10.48s / load **11.31s** | **没命中**，反而更慢 |
+| 同进程 KV 复用 | 第 1 轮 TTFT 5.79s → 第 2、3 轮 **0.33s** | ✅ **已生效**，这是有效的那个 |
+
+**两条反直觉的实测结论，值得单独记：**
+
+1. **`enable_thinking=false` 会让输出变长，不是变短。**
+   关掉后模型不用 `<think>` 结构，反而自由发挥打到 `max_new_tokens` 上限
+   （37 → 256 tok）。**这个开关不能碰。**
+
+2. **文件级 `rkllm_load_prompt_cache` 没有命中。**
+   按官方文档 `save_prompt_cache=1` 存了 38.34 MB 的 cache，
+   `load_prompt_cache` 返回 0、加载耗时 0.04s，但 TTFT 从 10.48s 变成 11.31s。
+   说明前缀没匹配上（`set_function_tools` 每次重建模板，可能差一个 token）。
+   **同进程内的 KV 复用是有效的，跨进程的文件 cache 不是。**
+
+#### 唯一落地的优化：`max_new_tokens` 512 → 192
+
+| | 改前 | 改后 |
+| :--- | ---: | ---: |
+| 最坏生成延迟 | **51 s**（512 tok × 100ms） | **19 s**（192 tok） |
+| 实测长尾覆盖 | 191 tok | 191 tok（刚好覆盖） |
+
+依据：今天所有实测样本的 token 分布 8 / 15 / 16 / 27 / 31 / 37 / 48 / 61 /
+77 / 90 / 99 / 107 / 148 / 191 —— 中位数约 70，长尾 191。
+`512` 是长尾的 2.7 倍，纯浪费。
+
+**语音交互场景下"偶尔等 51 秒"不可接受**，这个上限必须收紧。
+
+#### 还没做但值得做的（按收益排序）
+
+| # | 做法 | 预期收益 | 代价 |
+| :--: | :--- | :--- | :--- |
+| 1 | **让回答更短**（改 system prompt + few-shot） | 每减 10 tok 省 1 s | 可能损害信息量，需 A/B |
+| 2 | **流式播报**（边生成边 TTS） | 感知延迟 = TTFT 0.33s，而非总耗时 | 要改 voice_gateway 的管道读取逻辑 |
+| 3 | 工具调用改"少轮次"（一次拿全部状态） | 省掉中间轮 1.9s prefill | 要合并工具或改 prompt |
+| 4 | 尝试 `open_rknpu2_lm_infer` 替代 rkllm | 社区报 +50%~2× | 第三方运行时，稳定性未知，工程量大 |
+| 5 | 自己重转模型开更长上下文 | 只在需要长上下文时 | x86 + 30 GB + 几十分钟 |
+
+**收益最大的是 #2 流式播报** —— 它不改模型、不动 NPU，
+但把"用户等多久才听到第一个字"从 10 秒压到 0.33 秒。
+这是体验上的数量级差别，不是百分比。
+
+#### 复现
+
+```bash
+# 多轮 KV 复用验证（这个能证明 prefill 没重复算）
+/root/bench_cache2 /root/rkllm_deploy/qwen3.5-2b_w8a8_rk3588.rkllm
+
+# 采样参数影响
+/root/bench_tok /root/rkllm_deploy/qwen3.5-2b_w8a8_rk3588.rkllm 128 greedy
+/root/bench_tok /root/rkllm_deploy/qwen3.5-2b_w8a8_rk3588.rkllm 128 default
+
+# thinking 开关（反直觉，别关）
+/root/bench_think /root/rkllm_deploy/qwen3.5-2b_w8a8_rk3588.rkllm 1
+/root/bench_think /root/rkllm_deploy/qwen3.5-2b_w8a8_rk3588.rkllm 0
+```

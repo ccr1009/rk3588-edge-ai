@@ -2706,7 +2706,18 @@ int main(int argc, char** argv) {
 
     RKLLMParam param = rkllm_createDefaultParam();
     param.model_path = "qwen3.5-2b_w8a8_rk3588.rkllm";
-    param.max_new_tokens = 512;
+    // ★ 2026-12-10：512 -> 192。
+    //   实测每 token 稳定 ~100ms（约 10 tok/s）。这个速度与 NPU 频率无关 ——
+    //   NPU 已经跑在 1GHz 满频（available 300M~1G，cur=1G），
+    //   CPU 是 performance governor（A76 2.3GHz），DDR 2112MHz。
+    //   **没有调频空间了**，decode 阶段就是这么快。
+    //
+    //   512 tok 意味着 **51 秒上限**，而今天全部实测样本长尾只到 191 tok
+    //   （中位数约 70）。这是 2.7 倍的最坏情况浪费。
+    //   语音交互场景下"偶尔等 51 秒"不可接受，上限必须收紧。
+    //
+    //   192 = 19 秒上限，覆盖实测全部样本。
+    param.max_new_tokens = 192;
     // task-6: 多步研判一轮会回填 3~4 个工具 Observation(事件列表可达 1.5KB),
     // 2048 上下文直接把终局汇报挤爆(The context is not enough!), 提到 8192 (模型头上限 16384)
     param.max_context_len = 8192;
