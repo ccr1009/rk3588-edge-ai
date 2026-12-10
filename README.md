@@ -33,11 +33,11 @@
 | 入口 | 端口 | 画面内容 | 分辨率/帧率 | 占用摄像头 |
 | :--- | :---: | :--- | :--- | :---: |
 | **车辆检测看板**（推荐演示） | **8090** | 真实路景 + 每车彩色 3D 立方体框 + 距离标注 + BEV 雷达 | 1280×720 @ **24~28 fps** | ❌ 读 mp4 |
-| **摄像头实时预览** | **8080** | 摄像头画面 + 3D 框 + BEV 雷达 + 遥测 HUD | 1920×1080 @ **~21 fps** | ✅ |
+| **摄像头实时预览** | **8080** | 摄像头画面 + 3D 框 + BEV 雷达 + 遥测 HUD | 1280×720 @ **~30 fps** | ✅ |
 | **车载 3D 看板**（摄像头模式） | 8090 | 同看板，输入换成摄像头 | 1280×720 @ **~29 fps** | ✅ |
 
 > **8080 和 8090 功能几乎一样**（同一套视觉算法、都有 3D 框和 BEV 雷达），区别是：
-> 8080 分辨率高（1080p）但没有数据接口；8090 有 `/api/stats` JSON（每辆车的类别/置信度/距离）。
+> 8080 是摄像头实时输入（1280×720 @ 30 fps）但没有数据接口；8090 有 `/api/stats` JSON（类别/置信度/距离）。
 > **面试演示用 8090**，能拿出结构化数据比只有截图有说服力。
 
 ![8090 看板实时画面](docs/images/bev_dashboard_live_720p.jpg)
@@ -201,7 +201,7 @@ journalctl -u <unit> -f
 
 | 端口 | 用途 | systemd unit | 占摄像头 |
 | :---: | :--- | :--- | :---: |
-| **8080** | 摄像头实时预览（1080p） | `edgevision-preview` | ✅ |
+| **8080** | 摄像头实时预览（1280×720 @ 30 fps） | `edgevision-preview` | ✅ |
 | **8090** | 车辆检测看板（mp4） | `edgevision-dashboard` | ❌ |
 | **8090** | 车辆检测看板（摄像头） | `edgevision-dashboard-cam` | ✅ |
 | **9000** | TCP 定长帧推流（248 B） | `edgevision` | ✅ |
@@ -241,8 +241,9 @@ dmesg | grep -i 'used:' | tail -3
 
 ## Agent 能控什么
 
-Agent 通过 `control_service` 工具管理 **7 个服务别名 / 9 个 systemd unit**，支持 `start` / `stop` / `status`。
-云台另有两个专属工具 `get_gimbal_status` / `control_gimbal`（不走 `control_service`）。
+Agent 共 **10 个硬件工具**。其中 `control_service` 管理 **7 个服务别名 / 9 个 systemd unit**
+（`start` / `stop` / `status`），云台另有 `get_gimbal_status` / `control_gimbal`
+两个专属工具（不走 `control_service`），视觉侧有 `get_vision_objects` 读画面目标列表。
 
 > **为什么别名 7 个而 unit 9 个**：`tts-daemon` 不单独暴露给 Agent —— 它由
 > `voice-gateway.service` 的 `Wants=tts-daemon.service` 拉起，随语音网关一起生灭
@@ -260,15 +261,21 @@ Agent 通过 `control_service` 工具管理 **7 个服务别名 / 9 个 systemd 
 | "打开巡检守护" | 启动快层守护 | 只读探测 | `edgevision-patrol` |
 | "关掉看板" / "关掉预览" | 停对应服务 | — | 同上 |
 | "看板在跑吗" | 查状态 | — | 同上 |
-| **"启动舵机跟随"** | **答"舵机还没接入"** | 硬件缺失 | 无 unit |
+| **"启动舵机跟踪"** | 启动 `gimbal-bridge` + `gimbal-tracker`，切到 track 模式 | ✅ 独占 | `gimbal-tracker` |
+| "追人 / 追车 / 追杯子" | 设类别 + 切 track，写后回读确认 | ✅ 独占 | 同上 |
+| "停止 / 别追了" | 切 hold，停住不动 | ✅ 独占 | 同上 |
+| "回中 / 归位" | 回启动姿态 | ✅ 独占 | 同上 |
 
 ### 三个已实现的保护
 
 1. **摄像头冲突检测**：启动前用 `fuser` 探真实占用，返回 `error: camera_busy` + 谁占着，
    **绝不静默停掉另一个服务**（7×24 推流断掉你看不见）
 2. **端口冲突检测**：8090 两种模式互斥，返回 `error: port_busy`
-3. **舵机防误判**：快速通道直接答死，不会去猜成其他服务
-   （曾出现过说"舵机"导致 Agent 把自己关掉的 bug）
+3. **云台意图走确定性快速通道，不交给 LLM**
+   实测 2B 模型会调错工具（说"追杯子"去调 `get_led_status`，汇报变成灯的状态），
+   所以「追/停/回中/启动」这类明确祈使句一律走规则分支，0.05 秒响应、不经过模型。
+   判据表在 `lab/agent/gimbal_intent.hpp`，配套 `test_class_route.cpp`（104 条）
+   + `test_intent_negative.cpp`（83 条**反例**断言）。
 
 ### 服务启动后一定报地址
 
@@ -308,12 +315,15 @@ prompt 明确禁止说 `localhost`——你在自己电脑上开 localhost 指�
 |---|---|---|
 | **8090 看板（mp4）** | **24~27 fps**（p50 25.71），单帧 p50 **38.90 ms**，1280×720 MJPEG 144 KB/帧 | 200 样本直采 `/api/stats`；**带背景负载测的**，输入是视频文件 |
 | **8090 看板（摄像头）** | **29.19 fps / 34.26 ms** | 实测 `/api/stats`，比 mp4 模式快（省掉 H.264 软解 5.3 ms） |
-| **8080 预览（摄像头，1080p）** | **~21.7 fps / 44.6 ms** | 分辨率更高，所以单帧更慢 |
+| **8080 预览（摄像头，1280×720）** | **~30 fps** | 与追踪器同一颗 UVC，`cap.set` 后回读确认 1280×720 |
 | 看板分段耗时 | `capture 5.42 + prep 7.84 + npu 16.39 + draw 1.58 + encode 7.55 = 38.90 ms` | **瓶颈在 CPU 侧（prep+encode 40%）不在 NPU（42%）** |
 | MPP 硬解 MJPG | **p50 1.03 ms** vs 软解 7.76 ms（7.6×） | 200/200 有效帧，9 图 PSNR 49.9~77.2 dB |
 | INT8 量化掉点 | **mAP@0.5 0.6087 → 0.6002（−0.85 点 / −1.4%）** | COCO128 是训练子集，绝对 mAP 偏乐观，相对掉点成立 |
 | 模型体积 | INT8 **6.22 → 4.34 MB（−30.2%）** | FP32 ONNX 12.2 MB，两步分开算 |
 | 端侧 Agent 端到端 | **106.5~112.2 s** / 4~5 个工具 / **1315~1350 字** | Qwen3.5-2B W8A8，单板离线，三次独立测量 |
+| **语音首字延迟（流式播报）** | **6.23 s**（改前 11.5~17.1 s，**−71%**） | 边生成边播，58 次 `/status` 轮询不占 LLM；见 BENCHMARKS §2.20 |
+| **LLM 生成速度** | **10 tok/s**（prefill 135 tok/s，TTFT 0.33 s） | Qwen3.5-2B W8A8，NPU 1 GHz 满频、CPU performance governor |
+| **YOLO 逐类召回** | person **66%** / chair 49% / bottle 33% / **cup 25%** / **cell phone 0%** | COCO128，conf=0.25，IoU=0.5；见 YOLO_DETECTION_LIMITS §9 |
 | ASR | RTF **0.023**（比实时快约 40×） | Paraformer-zh-small int8 |
 | TTS | RTF **0.564**（4 线程最优） | vits-zh-fanchen-C |
 | 巡检守护告警闪灯 | 占空比 **49.7%** vs 基线 20.0%（+29.7pp） | 0.02 s 采样，6 s / 300 点 |
@@ -332,7 +342,7 @@ prompt 明确禁止说 `localhost`——你在自己电脑上开 localhost 指�
 | ByteTrack 进 C++ | **未实现**，`track/` 下只有 Python 仿真 |
 | 整机功耗 | **未测**，无功率计 |
 | MPP 硬编 JPEG | **已实现但已否掉**，实测比软编慢（见关键技术点 5） |
-| **舵机跟随** | **代码有、硬件未接**。等 ESP32-S3 到货 |
+
 
 ---
 
@@ -445,7 +455,7 @@ bash lab/build/build_patrol_daemon.sh   # 巡检守护
 ### 改完代码必须跑回归
 
 ```bash
-python3 /root/regress.py    # 20 条，约 2 分钟
+python3 /root/regress.py    # 33 条，约 3 分钟
 ```
 
 ---
@@ -458,7 +468,7 @@ python3 /root/regress.py    # 20 条，约 2 分钟
 | [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) | 现在能干什么 + 下一步 | 接手先看这份 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 三条技术线怎么串、端口进程表 | 讲项目从这里开始 |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | 全部性能/精度实测，含口径与局限 | 想知道数字怎么来的 |
-| [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | **55 条**踩坑记录 | 遇到问题时查 |
+| [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | **60 条**踩坑记录 | 遇到问题时查 |
 | [`docs/OPEN_ISSUES.md`](docs/OPEN_ISSUES.md) | 未关闭问题清单（A/B/C 分类） | 改代码前看，别重复已有取舍 |
 | [`AGENTS.md`](AGENTS.md) | 项目总纲与工作约定 | 了解这个仓库怎么协作 |
 
@@ -466,7 +476,7 @@ python3 /root/regress.py    # 20 条，约 2 分钟
 
 | 文档 | 内容 |
 | :--- | :--- |
-| `AGENT_TOOLS.md` | Agent 7 个硬件工具的契约与设计取舍 |
+| `AGENT_TOOLS.md` | Agent **10 个**硬件工具的契约与设计取舍 |
 | `AGENT_MULTISTEP_DEMO.md` | 两幕演示设计 + 3 个缺陷复盘 |
 | `AGENT_TEST_PLAN.md` | 12 用例表 + 指标口径 + 故障注入 |
 | `PATROL_DAEMON_DESIGN.md` | 快慢双系统，为什么快层不用 LLM |
@@ -516,14 +526,24 @@ python3 /root/regress.py    # 20 条，约 2 分钟
 - 语音网关 + 视觉服务同跑时，Agent 响应从 10 s 劣化到 39 s
 
 **Agent 层**
-- 唤醒严格命中 **80%**（8/10），误识集中在「角瑞」「巧瑞」这类 X瑞 族
+- 唤醒严格命中 **80%**（8/10），误识集中在「角瑞」「巧瑞」这类 X瑞 族；
+  说成「小翠」也会漏（`lab/voice/voice_check.sh` 可自查全链路）
 - decode **10 tok/s**，看板在跑时降到 3 tok/s（内存带宽锁死）
-- 无 barge-in（播报期间不听）
-- 上下文 16K 无主动管理
+- **无 barge-in**：播报期间 ASR 被 `SIGSTOP` 冻结，喊「停」听不见
+- 上下文 16K 无主动管理（`max_context_len=8192`，`max_new_tokens` 已收到 192）
+
+**视觉层（这是当前最大的真实短板）**
+- **YOLOv8n 对 cup / cell phone 的召回率只有 25% / 0%**（COCO128 实测）。
+  实时画面 30 帧采样：person 100%、cup/phone/bottle 全 0%。
+- 根因**不是目标太小**（bottle 更小但召回更高），是**类别特征学得不好**。
+  已实测排除：数字变焦、960 输入、832×480 贴比例、SAHI 切片（去重后 7 vs 7）。
+  **唯一剩下的路是标注自己的数据微调**（约 1.5 天）。
+- 演示建议追人（100%）/ 车 / 椅子，**不要用追水杯手机演示**
 
 **硬件**
 - **cam1（`/dev/video81`）当前已物理移除**，板上只有 cam2
-- 舵机云台硬件未到货
+- 云台已接入并可用（ESP32-S3 + 2× DS3120，USB CDC 直连），
+  但它与 8080/8090/9000 **抢同一颗 UVC**，同一时刻只能开一个
 
 **工程债**（见 [`docs/OPEN_ISSUES.md`](docs/OPEN_ISSUES.md)）
 - `cam_read()` 等公共逻辑在 4 个文件里重复实现

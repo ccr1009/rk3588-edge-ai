@@ -41,7 +41,7 @@
 
 | 文件 | 是什么 | 部署到板上 |
 | :--- | :--- | :--- |
-| `rkllm_embodied_agent.cpp` | **Agent 主体**：7 个硬件工具、sys_prompt、快速通道、护栏 | `/root/rkllm_deploy/rkllm_embodied_agent.cpp` |
+| `rkllm_embodied_agent.cpp` | **Agent 主体**：10 个硬件工具、sys_prompt、快速通道、护栏 | `/root/rkllm_deploy/rkllm_embodied_agent.cpp` |
 | `edgevision_patrol_daemon.cpp` | **巡检守护快层**：5 s 周期采温度/NPU/视觉帧，迟滞状态机控 LED，**刻意不加载 LLM** | `/root/lab/edgevision_patrol_daemon` |
 | `edgevision_agent_server.cpp` | 8088 HTTP/JSON RPC 控制面 | 单独 `g++`，见文件头注释 |
 | `diag_patrol_launch.sh` | 守护启动失败诊断 | `/root/` |
@@ -203,7 +203,7 @@ ssh rk3588 'cd /root/rkllm_deploy && tr -d "\r" < agent_new.cpp > rkllm_embodied
 ## 四、改完必须做的两件事
 
 ```bash
-python3 /root/regress.py     # 20 条已知行为，必须全绿
+python3 /root/regress.py     # 33 条已知行为，必须全绿
 python3 /root/explore.py     # 15 项边界探测，看有没有新发现
 ```
 
