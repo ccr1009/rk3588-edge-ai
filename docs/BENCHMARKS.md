@@ -1925,3 +1925,99 @@ AP 这种带插值细节的指标上不成立 —— 差 0.01~0.07 完全可能�
 /root/rknn_env/bin/python /root/map_5095.py
 #   → mAP@0.5 = 0.6002，mAP@0.5:0.95 = 0.4459
 ```
+---
+
+### 2.18 MiniCPM5-2B 能不能替掉 Qwen3.5-2B（2026-12-10）
+
+**结论先说：能跑，但不建议换 —— 卡在上下文长度，不是速度。**
+
+#### 实测（板端，同一条件 ctx=4096 / thinking=off / greedy / 64 max_tokens）
+
+| 项 | Qwen3.5-2B w8a8（现用） | MiniCPM5-2B w8a8（候选） |
+| :--- | ---: | ---: |
+| 模型文件 | 2.8 GB | **2.64 GiB**（2,830,181,700 B） |
+| 加载时间 | 3.52 s | **2.65 s** |
+| TTFT（首 token） | 0.33 s | **0.19 s** |
+| 生成速度 | **14.90 tok/s** | 11.30 tok/s |
+| 一次短答总耗时 | **1.00 s** | 3.46 s |
+| RSS 峰值 | 2,258 MB | 2,516 MB |
+| **上下文上限** | **16,384**（agent 用 8,192） | **4,096**（预转换版，改不了） |
+
+**速度上 Qwen3.5-2B 反而更快**（14.9 vs 11.3 tok/s）。这跟第三方博客报的
+「MiniCPM5-2B 10.9 tok/s、CP 值最高」量级一致 —— 差异来自我们的 prompt 更短、
+锁频状态不同，不是谁测错了。
+
+#### 真正的卡点：4,096 上下文装不下 agent 的一个请求
+
+| 一项请求里有什么 | 估算 token |
+| :--- | ---: |
+| system prompt（实测提取） | ~605 |
+| 9 个工具 schema 描述 | 1,500 ~ 2,500 |
+| 对话历史 | 不定 |
+| 工具返回（云台 `/status` 一条） | 200+ |
+| **合计** | **极易撞 4,096** |
+
+撞了会怎样：`rkllm_init` 阶段不报错（它只校验 `max_context_len <= 模型上限`），
+但运行时 prompt 超了会被截断 —— **模型看不到后半段 system prompt 和部分工具定义**，
+表现为"工具调错""忘了约束"。这比报错更难查。
+
+**实测佐证**：我故意把 13,764 字节的长 prompt 塞进 4,096 上下文，
+`rkllm_run` 返回 0（不报错），但耗时 37.82 s —— 说明它接受了，但行为不可预期。
+
+#### 为什么是 4,096
+
+预转换模型是 `oliver0804/MiniCPM5-2B-RK3588-rkllm-w8a8`（HF 上公开的第三方转档）。
+模型自身的 `max_context_limit` 被压到 4096，写 8192 直接报：
+
+```
+E rkllm: Max_context[8192] must be less than the model's max_context_limit[4096]
+```
+
+上游 MiniCPM5-2B 原生支持 131,072 token，但**转档时压缩了**（大概率是为了省 KV cache 内存）。
+要拿回长上下文只能自己重转 —— 需要一台 x86 + rkllm-toolkit + 30 GB 磁盘 + 几十分钟。
+
+#### 另一个必须注意的点：thinking 关不掉
+
+`RKLLMInput.enable_thinking = false` 设了也没用。MiniCPM5-2B 的回答里**固定带
+`<think>` 块**（实测每次都出现），把它自己的推理过程也生成出来：
+
+```
+<think>
+首先，用户要求我启动云台追踪。
+然后，我需要用一句话来回答。
+接着，我必须确保不解释，也不进行思考。
+</think>
+启动云台追踪。
+```
+
+这段思考占了生成 token 的一大半（37 段里大半是思考）。agent 场景要的是
+"一句话一个动作"，这些 token 纯属浪费。`enable_thinking` 字段是给 Qwen3 系的，
+MiniCPM5 的 thinking 由 chat template 的 token 控制，要关得改 template。
+
+#### 结论
+
+| 场景 | 建议 |
+| :--- | :--- |
+| **当前 agent（9 工具 + 多轮 + 长 system prompt）** | **不换**。4,096 装不下，换了会出难查的截断问题 |
+| 单轮问答 / 短 prompt / 演示 | 可以考虑，TTFT 0.19s 比 Qwen 快 |
+| 想要更强能力 | 换 MiniCPM5-2B 没意义（速度还慢），要换就换更大的（Qwen3-4B 之类），但 8 GB 内存吃紧 |
+
+**红线**：不要因为"MiniCPM5-2B 是 2B 级 SOTA"就默认它更适合。
+在端侧，**装得下** > **跑得快** > **能力强**。4,096 上下文是硬约束，
+它先把"能不能装下"这一关判了死刑。
+
+#### 复现
+
+```bash
+# 下载（2.64 GiB，约 30 分钟）
+hf download oliver0804/MiniCPM5-2B-RK3588-rkllm-w8a8 \
+    MiniCPM5-2B_RK3588_w8a8.rkllm --local-dir /root/models
+
+# 同条件对比（ctx=4096 / thinking=off / greedy）
+/root/bench2 /root/rkllm_deploy/qwen3.5-2b_w8a8_rk3588.rkllm "Qwen3.5-2B" "启动云台追踪。用一句话回答，不要解释，不要思考。" 4096 0
+/root/bench2 /root/models/MiniCPM5-2B_RK3588_w8a8.rkllm        "MiniCPM5-2B" "启动云台追踪。用一句话回答，不要解释，不要思考。" 4096 0
+```
+
+**注意**：跑之前先 `pkill -9 rkllm_embodied_agent_p0` 并等 6 秒。
+两个 rkllm 进程虽然能共存（实测），但每个要 ~2.3 GB IOVA，
+4 GiB 的 IOMMU 跑不动三个。
