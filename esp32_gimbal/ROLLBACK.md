@@ -111,7 +111,7 @@ ssh rk3588 "cd /root/lab && ls -l w4_edgevision_gimbal_preview.v2"
 
 ```powershell
 # ESP32 插 PC，烧回旧固件
-& "C:\Users\15354\.espressif\python_env\idf6.0_py3.13_env\Scripts\python.exe" `
+& "<user>\.espressif\python_env\idf6.0_py3.13_env\Scripts\python.exe" `
     -m esptool --chip esp32s3 --port COM6 -b 460800 `
     write-flash 0x0 D:\a研究生\项目\rk3588项目\rk3588-edge-ai\esp32_gimbal\build\esp32_gimbal_merged.bin
 ```

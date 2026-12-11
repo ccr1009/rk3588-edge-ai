@@ -50,7 +50,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $here = $PSScriptRoot
-$py = "C:\Users\15354\.espressif\python_env\idf6.0_py3.13_env\Scripts\python.exe"
+$py = "$env:USERPROFILE\.espressif\python_env\idf6.0_py3.13_env\Scripts\python.exe"
 
 if (-not (Test-Path $py)) { Write-Host "找不到 python: $py" -ForegroundColor Red; exit 1 }
 

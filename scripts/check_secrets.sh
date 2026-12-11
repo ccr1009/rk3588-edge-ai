@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check_secrets.sh —— 扫整个 git 跟踪内容里有没有凭据/内网 IP 泄漏
+# check_secrets.sh —— 扫整个 git 跟踪内容里有没有凭据/内网 IP、以及可识别个人身份的信息泄漏
 #
 # 为什么需要这个脚本（2026-11-19 事故）：
 #   2026-10-25 项目做过一次 `git filter-branch` 清理公开仓库里的板子 root 密码，
@@ -50,12 +50,31 @@ RULES=(
 )
 
 # ---------------------------------------------------------------------------
-# 白名单：允许出现的文件（历史归档、本脚本自身、说明性文档里的示例）
+# 身份信息规则表（2026-12-11 新增）
+#   起因：公开仓库的 demo 看板与 docs 里写着「南科大 (SUSTech) · 陈创荣」，
+#   有人看完仓库就能反推本人在读学校与姓名。
+#   与 RULES 分开：下面的 docs/archive 白名单只该豁免凭据类（历史归档保留当时上下文），
+#   不应顺带豁免身份信息。
+# ---------------------------------------------------------------------------
+IDENTITY_RULES=(
+    '南方科技大学|南科大|SUSTech|在读学校'
+    '广州大学|本科学校'
+    '陈创荣|本人姓名'
+    '汕头|金中|濠江|籍贯/高中'
+    '黄波|先进院|siat\.ac\.cn|导师与所在单位'
+    '(^|[^0-9])0854([^0-9]|$)|(^|[^0-9])2029 ?届|(^|[^0-9])2026 ?级|学历年份可反查信息'
+    'C:/Users/15354|本机用户目录'
+)
+
+# ---------------------------------------------------------------------------
+# 白名单：允许出现的文件（历史归档、本脚本自身）
 #   用路径前缀匹配。加白名单必须写清理由。
+#   **只对 RULES（凭据/内网 IP）生效，不豁免 IDENTITY_RULES** ——
+#   历史归档保留当时上下文是为了讲清问题，不是为了把真实学校名一直挂在公开仓库里。
 # ---------------------------------------------------------------------------
 WHITELIST=(
     'scripts/check_secrets.sh'   # 本脚本自己就写着这些正则和密码明文，不豁免必自我误报
-    'docs/archive/'              # 早期设计稿归档，保留当时上下文，不对外宣传
+    'docs/archive/'              # 早期设计稿归档，保留当时上下文，不对外宣传（仅 RULES）
 )
 
 is_whitelisted() {
@@ -73,46 +92,65 @@ TOTAL=0
 FAILED=0
 
 echo "=================================================================="
-echo " check_secrets.sh —— 凭据 / 内网 IP 泄漏扫描"
+echo " check_secrets.sh —— 凭据 / 内网 IP / 身份信息 泄漏扫描"
 echo " 仓库: $REPO_ROOT"
 echo " 范围: $( [ "$SCAN_HISTORY" = "1" ] && echo 'git 全部历史' || echo 'git 已跟踪内容' )"
 echo "=================================================================="
 
-for entry in "${RULES[@]}"; do
-    pattern="${entry%%|*}"
-    desc="${entry#*|}"
+# scan <规则数组名> <是否应用白名单 0/1> <标题>
+scan() {
+    local -n _rules="$1"
+    local use_wl="$2"
+    local heading="$3"
+    local entry pattern desc raw filepart filtered n
 
-    if [ "$SCAN_HISTORY" = "1" ]; then
-        # 历史模式：逐个 rev 扫，能定位到「哪个提交引入的」
-        raw="$(git grep -n -E -I "$pattern" $(git rev-list --all) -- . 2>/dev/null || true)"
-    else
-        raw="$(git grep -n -E -I "$pattern" -- . 2>/dev/null || true)"
-    fi
+    echo ""
+    echo "-- $heading"
 
-    # 过滤白名单
-    filtered=""
-    if [ -n "$raw" ]; then
-        while IFS= read -r line; do
-            [ -z "$line" ] && continue
-            # git grep 输出形如 path:lineno:content 或 <rev>:path:lineno:content
-            filepart="${line%%:*}"
-            if [ "$SCAN_HISTORY" = "1" ]; then
-                filepart="$(echo "$line" | sed -E 's/^[0-9a-f]{7,40}:(.*)/\1/' | cut -d: -f1)"
-            fi
-            is_whitelisted "$filepart" && continue
-            filtered="$filtered$line"$'\n'
-        done <<< "$raw"
-    fi
+    for entry in "${_rules[@]}"; do
+        # 模式在前、说明在最后一个 | 之后。
+        # 注意不能用 ${entry%%|*} —— 它从**第一个** | 开始截，
+        # 会把「南方科技大学|南科大|SUSTech|在读学校」只当成第一个词。
+        pattern="${entry%|*}"
+        desc="${entry##*|}"
 
-    if [ -n "${filtered//[$'\n' ]/}" ]; then
-        n="$(printf '%s' "$filtered" | grep -c . || true)"
-        echo ""
-        echo "✗ 命中 [$desc] 共 $n 处："
-        printf '%s' "$filtered" | sed 's/^/    /' | cut -c1-200
-        FAILED=$((FAILED + n))
-    fi
-    TOTAL=$((TOTAL + 1))
-done
+        if [ "$SCAN_HISTORY" = "1" ]; then
+            # 历史模式：逐个 rev 扫，能定位到「哪个提交引入的」
+            raw="$(git grep -n -E -I "$pattern" $(git rev-list --all) -- . 2>/dev/null || true)"
+        else
+            raw="$(git grep -n -E -I "$pattern" -- . 2>/dev/null || true)"
+        fi
+
+        # 过滤白名单
+        filtered=""
+        if [ -n "$raw" ]; then
+            while IFS= read -r line; do
+                [ -z "$line" ] && continue
+                # git grep 输出形如 path:lineno:content 或 <rev>:path:lineno:content
+                filepart="${line%%:*}"
+                if [ "$SCAN_HISTORY" = "1" ]; then
+                    filepart="$(echo "$line" | sed -E 's/^[0-9a-f]{7,40}:(.*)/\1/' | cut -d: -f1)"
+                fi
+                # 本脚本自己就写着这些正则，两个扫描都必须跳过
+                case "$filepart" in scripts/check_secrets.sh) continue ;; esac
+                if [ "$use_wl" = "1" ] && is_whitelisted "$filepart"; then continue; fi
+                filtered="$filtered$line"$'\n'
+            done <<< "$raw"
+        fi
+
+        if [ -n "${filtered//[$'\n' ]/}" ]; then
+            n="$(printf '%s' "$filtered" | grep -c . || true)"
+            echo ""
+            echo "✗ 命中 [$desc] 共 $n 处："
+            printf '%s' "$filtered" | sed 's/^/    /' | cut -c1-200
+            FAILED=$((FAILED + n))
+        fi
+        TOTAL=$((TOTAL + 1))
+    done
+}
+
+scan RULES 1 "凭据 / 内网 IP"
+scan IDENTITY_RULES 0 "身份信息（学校 / 姓名 / 籍贯 / 导师）"
 
 echo ""
 echo "------------------------------------------------------------------"
@@ -120,6 +158,7 @@ if [ "$FAILED" -gt 0 ]; then
     echo "✗ 共 $FAILED 处命中，请改为占位符后重试："
     echo "    板子 IP   -> <board-ip>"
     echo "    板子密码  -> 见本地私密记录（不要写进仓库）"
+    echo "    学校/姓名 -> 去掉，只留 ccr1009 这类公开可见的代号"
     echo "  参考 docs/workspace/AGENTS.md 第 2 节的写法。"
     exit 1
 fi

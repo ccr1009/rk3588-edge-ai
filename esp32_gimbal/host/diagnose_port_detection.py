@@ -131,7 +131,7 @@ try {
     print("     pwsh -File build.ps1 -Flash -Port COM5")
     print()
     print("   或者直接用 esptool：")
-    print("     & \"C:\\Users\\15354\\.espressif\\python_env\\idf6.0_py3.13_env\\Scripts\\python.exe\" `")
+    print("     & \"<user>\\.espressif\\python_env\\idf6.0_py3.13_env\\Scripts\\python.exe\" `")
     print("         -m esptool --chip esp32s3 --port COM5 -b 460800 `")
     print("         write_flash 0x0 build\\esp32_gimbal_333hz_merged.bin")
     print("=" * 76)

@@ -41,7 +41,7 @@ R 14 回环自测（ESP32 量自己 pad 上的真实电平）
 cd D:\a研究生\项目\rk3588项目\rk3588-edge-ai\esp32_gimbal
 
 # 一键：烧写 + 自动跑全部 4 个实验 + 自动判读
-& "C:\Users\15354\.espressif\python_env\idf6.0_py3.13_env\Scripts\python.exe" `
+& "<user>\.espressif\python_env\idf6.0_py3.13_env\Scripts\python.exe" `
     host\flash_and_run_diag.py
 ```
 
@@ -72,7 +72,7 @@ python3 /root/esp32_gimbal/esptool_over_usb.py  # 另开终端，按它打印的
 ### 手动烧（esptool 直接来）
 
 ```powershell
-$py = "C:\Users\15354\.espressif\python_env\idf6.0_py3.13_env\Scripts\python.exe"
+$py = "<user>\.espressif\python_env\idf6.0_py3.13_env\Scripts\python.exe"
 & $py -m esptool --chip esp32s3 --port COM6 -b 460800 `
     write-flash 0x0 build\servo_diag_merged.bin
 ```

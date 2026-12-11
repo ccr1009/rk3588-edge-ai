@@ -51,8 +51,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 # ══════════════ 配置（换机器只改这两行） ══════════════
-$idfPath   = "C:\Users\15354\esp\esp-idf-v6.0.1"
-$toolsPath = "C:\Users\15354\.espressif"
+$idfPath   = "$env:USERPROFILE\esp\esp-idf-v6.0.1"
+$toolsPath = "$env:USERPROFILE\.espressif"
 # ═══════════════════════════════════════════════════════
 
 $pyEnv   = Join-Path $toolsPath "python_env\idf6.0_py3.13_env"

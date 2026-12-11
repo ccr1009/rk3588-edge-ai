@@ -365,7 +365,7 @@ ESP32-S3 `COM` 口 ──USB线──► EVM3588-B 的 USB HOST 口
 
 ### 4.1 本机环境（这里踩了四个坑，都已绕开）
 
-你的机器上装的是 **ESP-IDF v6.0.1**（`C:\Users\15354\esp\esp-idf-v6.0.1`）。
+你的机器上装的是 **ESP-IDF v6.0.1**（`<user>\esp\esp-idf-v6.0.1`）。
 直接用官方 `export.ps1` 会失败，`build.ps1` 已处理：
 
 | 问题 | 现象 | 处理 |

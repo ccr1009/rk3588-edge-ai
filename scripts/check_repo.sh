@@ -45,10 +45,12 @@ echo "=================================================================="
 # 1. 凭据泄漏（最重要，放第一条）
 # ---------------------------------------------------------------------------
 echo ""
-echo "[1] 凭据 / 内网 IP 泄漏"
+echo "[1] 凭据 / 内网 IP / 身份信息 泄漏"
 if [ -x "$SCRIPT_DIR/check_secrets.sh" ] || [ -f "$SCRIPT_DIR/check_secrets.sh" ]; then
     if bash "$SCRIPT_DIR/check_secrets.sh" >/tmp/_cs.log 2>&1; then
-        pass "无凭据泄漏（8 条规则 0 命中）"
+        # 不写死条数 —— 规则会增，写死了就是第二个「两处信息」只能对一处的坑
+        n_rules=$(bash "$SCRIPT_DIR/check_secrets.sh" 2>/dev/null | grep -oE '干净：[0-9]+ 条规则' | grep -oE '[0-9]+')
+        pass "无凭据与身份信息泄漏（${n_rules:-多} 条规则 0 命中）"
     else
         fail "发现凭据泄漏，详情："
         sed 's/^/      /' /tmp/_cs.log | tail -20
@@ -149,7 +151,11 @@ fi
 echo ""
 echo "[6] 文档服务数量口径"
 actual_unit=$(ls lab/services/*.service 2>/dev/null | wc -l | tr -d ' ')
-actual_alias=$(grep -cE '^\s*\{"[a-z_]+",\s*"' lab/agent/rkllm_embodied_agent.cpp 2>/dev/null || echo 0)
+# 只数 kServices[] 这张表。文件里另有一张关键词->unit 名的表
+# （{"edgevision", "推流网关"} 这种），它不是对外的服务别名，
+# 一起数会把 7 算成 8，误报「README 写 7 实 8」。
+actual_alias=$(sed -n '/^static const ServiceEntry kServices/,/^};/p' lab/agent/rkllm_embodied_agent.cpp \
+    | grep -cE '^\s*\{"[a-z_]+",\s*"' || echo 0)
 doc_bad=""
 
 # 根 AGENTS.md: "N 个 systemd unit"

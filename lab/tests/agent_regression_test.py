@@ -10,7 +10,7 @@ agent_regression_test.py —— RK3588 端侧具身 Agent 回归测试器 (PC �
                                     [--list] [--timeout 240]
 
 依赖: 仅 Python 3.8+ 标准库 (subprocess/ssh, 无 pytest / 无 requests)。
-板子要求: ssh 免密可达 (密钥 C:/Users/15354/.ssh/id_ed25519_rk3588, 别名 rk3588)。
+板子要求: ssh 免密可达 (密钥 <user>/.ssh/id_ed25519_rk3588, 别名 rk3588)。
 
 ==========================================================================
  stdout 契约假设 (与 rk3588-edge-ai/lab/rkllm_embodied_agent.cpp 对齐)

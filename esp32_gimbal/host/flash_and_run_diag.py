@@ -24,7 +24,7 @@
 环境
 ----
 用 ESP-IDF 自带的 python（里面已经装好 esptool + pyserial）：
-    C:\\Users\\15354\\.espressif\\python_env\\idf6.0_py3.13_env\\Scripts\\python.exe
+    <user>\\.espressif\\python_env\\idf6.0_py3.13_env\\Scripts\\python.exe
 """
 import argparse
 import os
