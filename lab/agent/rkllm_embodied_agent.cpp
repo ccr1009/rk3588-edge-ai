@@ -60,6 +60,23 @@ static bool g_service_in_turn = false;
 // 按本仓库的既定原则：B 类问题（模型行为）**必须落到代码上**，不能只靠 prompt。
 static bool g_gimbal_in_turn = false;
 
+// 本轮是不是**只读咨询**（问"有什么进程/谁在占用/跑了什么"这类）。
+//
+// ★ 为什么单独一个标志（2026-12-10 用户实测）：
+//   用户只问了一句「现在还有什么任务进程」，模型连续执行了 **4 次 control_led(heartbeat)**
+//   —— 它把 get_patrol_status 返回的 verdict 里"没有任何进程会自动根据温度切换 LED"
+//   这句话当成了"我应该去把 LED 设好"的理由。
+//
+//   现有的四道闸（g_service_in_turn / g_gimbal_in_turn / g_start_in_turn / 灯控守卫）
+//   全都拦不住它 —— 因为这些闸的触发条件是"本轮在聊某个具体对象"，
+//   而"问进程"这句话里**一个硬件名词都没有**。
+//
+//   判据不能枚举"用户可能怎么问进程"（那永远漏），要抓**提问的性质**：
+//   用户要的是"读一份清单"，不是"改一台设备"。
+//   所以这里定义成：**只要命中只读咨询的表述，本轮所有写操作一律拒绝**。
+//   读操作（get_*）全部放行 —— 它本来就要读。
+static bool g_readonly_query = false;
+
 int callback(RKLLMResult *result, void *userdata, LLMCallState state) {
     if (state == RKLLM_RUN_NORMAL) {
         if (!g_quiet) std::cout << result->text << std::flush;
@@ -1819,6 +1836,23 @@ std::string tool_get_patrol_events(const std::string& tail_raw) {
 }
 
 // -------------------------------------------------------------
+//  只读咨询的写操作守卫（2026-12-10）
+//
+//  为什么放在这里（dispatch 之前）：三个写工具分支都要用它，
+//  而它依赖的 g_readonly_query 是全局的；放在 try_fast_path 里会
+//  造成"先用后定义"，编译直接报 not declared。
+//
+//  判据见 g_readonly_query 的注释：抓"提问的性质"，不枚举"怎么问"。
+// -------------------------------------------------------------
+static std::string readonly_write_guard(const char* tool) {
+    if (!g_readonly_query) return "";
+    return std::string("[{\"success\": false, \"error\": \"rejected_by_guard\", "
+                       "\"note\": \"本轮用户在问现状（要一份清单/一个数字），不是让你改设备。"
+                       "工具 ") + tool + " 属于写操作，已被拒绝。"
+                       "请直接用已有读操作的结果回答用户的问题，不要再调用任何写工具。\"}]";
+}
+
+// -------------------------------------------------------------
 // 具身调度器: 解析模型输出中的所有 <tool_call> 并批量执行
 // -------------------------------------------------------------
 bool dispatch_all_tool_calls(const std::string& model_output, std::string& combined_observation_json,
@@ -1910,9 +1944,13 @@ bool dispatch_all_tool_calls(const std::string& model_output, std::string& combi
             obs = tool_get_led_status();
         } else if (tool_name == "control_led") {
             std::cout << "   -> 设定参数: mode = " << param_mode << std::endl;
-            // 语义泛化拦截：本轮在处理"服务"请求时，不许顺手改灯。
-            // 实测"打开车辆看板"会连带 control_led(heartbeat) —— 它把"打开"理解成了"开灯"。
-            if (g_service_in_turn) {
+            // ★ 只读咨询守卫（2026-12-10）：用户只在问现状时，绝不许改灯。
+            //   这一道必须排在 g_service_in_turn 之前 —— 上次漏的就是这里，
+            //   因为"问进程"那句话里一个服务名词都没有，g_service_in_turn 是 false。
+            const std::string guard = readonly_write_guard("control_led");
+            if (!guard.empty()) {
+                obs = guard;
+            } else if (g_service_in_turn) {
                 obs = "[{\"success\": false, \"error\": \"rejected_by_guard\", "
                       "\"note\": \"本轮正在处理服务启停请求，与指示灯无关，灯控已被拒绝。\"}]";
             } else {
@@ -1932,7 +1970,11 @@ bool dispatch_all_tool_calls(const std::string& model_output, std::string& combi
             // 实测模型会把"打开看板"扩展成"看板 + 巡检守护"一起启动。
             // 另加一道（2026-12-09）：本轮在处理云台请求时，绝不许碰 control_service。
             //   —— 2026-11-12 就是这条没拦，模型为了"启动舵机"去调了 voice，把 Agent 关了。
-            if (g_gimbal_in_turn) {
+            // 再加一道（2026-12-10）：只读咨询轮次，只许 status，不许 start/stop。
+            const std::string sguard = readonly_write_guard("control_service");
+            if (!sguard.empty() && param_action != "status") {
+                obs = sguard;
+            } else if (g_gimbal_in_turn) {
                 obs = "[{\"success\": false, \"error\": \"rejected_by_guard\", "
                       "\"note\": \"本轮在处理云台/舵机请求，与板载服务无关，control_service 已被拒绝。"
                       "云台只能用 control_gimbal 操作。\"}]";
@@ -1952,7 +1994,13 @@ bool dispatch_all_tool_calls(const std::string& model_output, std::string& combi
         } else if (tool_name == "control_gimbal") {
             std::cout << "   -> 设定参数: action = " << param_action_str
                       << ", target = " << param_target << std::endl;
-            obs = tool_control_gimbal(param_action_str, param_target);
+            // 只读咨询守卫：问"有什么在跑"时不该去动云台（status 除外）
+            const std::string gguard = readonly_write_guard("control_gimbal");
+            if (!gguard.empty() && param_action_str != "status") {
+                obs = gguard;
+            } else {
+                obs = tool_control_gimbal(param_action_str, param_target);
+            }
         } else {
             obs = "[{\"error\": \"Unknown tool requested: " + tool_name + "\"}]";
         }
@@ -1961,12 +2009,29 @@ bool dispatch_all_tool_calls(const std::string& model_output, std::string& combi
         std::cout << "========================================================\n" << std::endl;
 
         // 记录本轮实际触发的工具+参数签名(空转判定用)
+        //
+        // ★ 只记**写操作**（2026-12-10 修）。
+        //
+        //   原来记的是"所有工具全名+参数"。这个判据在实测里失效了：
+        //   模型每轮都会捎带一个不同的 get_*（get_system_health / get_led_status /
+        //   get_patrol_status 轮着来），于是"本轮签名"永远和上一轮不同 →
+        //   stall_rounds 永远归零 → 防重复形同不存在 → 一路跑满 5 轮。
+        //
+        //   判据要抓的是"**它是不是在原地反复改同一个东西**"：
+        //   读操作做多少次都无害，重复写同一台设备才是打转。
+        //   所以只把写进签名，且**去掉参数里的无关部分**，同一次写就是同一个签名。
         if (tools_sig) {
-            if (!tools_sig->empty()) *tools_sig += "|";
-            *tools_sig += tool_name + ":" + (tool_name == "control_led" ? param_mode
-                                             : (tool_name == "get_patrol_events" ? param_tail
-                                             : (tool_name == "control_gimbal"
-                                                    ? param_action_str + "/" + param_target : "")));
+            const bool is_write = (tool_name == "control_led" ||
+                                   tool_name == "control_service" ||
+                                   tool_name == "control_gimbal");
+            if (is_write) {
+                if (!tools_sig->empty()) *tools_sig += "|";
+                *tools_sig += tool_name + ":" +
+                              (tool_name == "control_led" ? param_mode
+                               : (tool_name == "control_gimbal"
+                                      ? param_action_str + "/" + param_target
+                                      : param_name + "/" + param_action));
+            }
         }
 
         // 去掉前后方括号，提取对象内容以便合并
@@ -2020,8 +2085,80 @@ static const char* pick_variant(std::initializer_list<const char*> vs, size_t se
     return *(vs.begin() + (seed % n));
 }
 
+// ---------------------------------------------------------------------------
+//  只读咨询判定：这句话是不是"给我读一份清单/一个数字"，而不是"去改一台设备"
+//
+//  ★ 为什么不能靠"枚举硬件名词"来判（2026-12-10 实测）：
+//    用户问「现在还有什么任务进程」，句子里没有看板/灯/云台任何一个名词，
+//    四道现有的闸全部走空 → 落到 LLM → 模型连改 4 次 LED。
+//
+//  ★ 判据选"提问的性质"，不选"句子里有没有某物"：
+//    只读咨询的共同特征是**要一份现状**：有什么、谁在用、跑了什么、占多少。
+//    这类话里出现"进程/任务/服务/占用"是强信号。
+//    反向风险：用户说"把进程杀掉"是写操作，但它含"杀掉"，不属于只读表述，
+//    下面的表里没有"杀/停/关"，不会被误判。
+// ---------------------------------------------------------------------------
+// 只读咨询判定见 gimbal_intent.hpp 的 is_readonly_query()（单一实现，测试 include 同一份）。
+// 这里只做一个薄封装，避免每个调用点都写全命名空间。
+static bool is_readonly_query_cached(const std::string& q) {
+    return gimbal_intent::is_readonly_query(q);
+}
+
+// 写操作统一守卫见文件上方 readonly_write_guard()（必须在 dispatch 之前定义）。
+
 bool try_fast_path(const std::string& q, std::string& out) {
-    const size_t seed = q.size() * 131 + q[0];
+    const size_t seed = q.size() * 131 + (q.empty() ? 0 : q[0]);
+
+    // ---- 0.0 用户直接点了 systemd 单元名（2026-12-11 用户实测） ----
+    //
+    //  「关闭gimbal-tracker」「关掉gimbal-bridge」「停止tts-daemon」
+    //  —— 用户把服务名原样说出来了，没有第二种解释，必须直接执行。
+    //
+    //  原来这类句子会掉进云台分支的"纯状态汇报"（因为含 gimbal），
+    //  答一句"云台在跑，pan 1.2 度…" —— 用户点了名要关，系统给他读状态。
+    //
+    //  ★ 只认**完整单元名**（带连字符的那种），不认裸别名。
+    //    裸别名（"gimbal"/"preview"）有歧义，走下面的服务分支。
+    {
+        struct UnitAlias { const char* unit; const char* zh; };
+        static const UnitAlias kUnits[] = {
+            {"gimbal-tracker", "云台追踪"},
+            {"gimbal-bridge",  "云台桥接"},
+            {"tts-daemon",     "TTS 常驻"},
+            {"voice-gateway",  "语音网关"},
+            {"edgevision-preview",       "摄像头预览"},
+            {"edgevision-dashboard",     "车辆看板"},
+            {"edgevision-dashboard-cam", "摄像头看板"},
+            {"edgevision-patrol",        "巡检守护"},
+            {"edgevision",               "推流网关"},
+        };
+        for (const auto& u : kUnits) {
+            if (q.find(u.unit) == std::string::npos) continue;
+            if (gimbal_intent::has_negation(q)) {
+                out = std::string("好，不动 ") + u.unit + "。";
+                return true;
+            }
+            if (!has_any(q, {"关闭", "关掉", "停止", "停掉", "启动", "开启", "打开",
+                             "重启", "状态"})) continue;
+
+            std::string action = "status";
+            if (has_any(q, {"关闭", "关掉", "停止", "停掉"}))      action = "stop";
+            else if (has_any(q, {"启动", "开启", "打开", "重启"})) action = "start";
+
+            const std::string obs = run_cmd(std::string("systemctl ") + action + " " +
+                                            u.unit + " 2>&1");
+            sleep(2);
+            const std::string now = run_cmd(std::string("systemctl is-active ") + u.unit + " 2>&1");
+            const bool ok = (action == "stop") ? (now != "active")
+                          : (action == "start") ? (now == "active") : true;
+            out = std::string(u.zh) + "（" + u.unit + "）";
+            if (action == "stop")       out += ok ? "已停止。" : "停不掉，还在跑。";
+            else if (action == "start") out += ok ? "已启动。" : "起不来。";
+            else                        out += (now == "active") ? "在运行。" : "没在运行。";
+            (void)obs;
+            return true;
+        }
+    }
 
     // ---- 0. "日志怎么看" 这类元问题 ----
     // 实测踩过：说"语音助手日志怎么看"，被下面的服务分支当成 status 查询，
@@ -2029,6 +2166,63 @@ bool try_fast_path(const std::string& q, std::string& out) {
     if (q.find("日志") != std::string::npos) {
         out = "语音链路看 journalctl -u voice-gateway -f，Agent 自己的输出也在里面；"
               "旧的滚动日志在 /tmp/vgw.log。";
+        return true;
+    }
+
+    // ---- 0.1 进程 / 占用清单：真读一份现状，别交给模型 ----
+    //
+    // ★ 2026-12-10 用户实测：问「现在还有什么任务进程」，
+    //   模型连续执行 4 次 control_led(heartbeat)，5 轮后撞上限，一个字的回答都没有。
+    //   根因是它把 get_patrol_status 的 verdict（"没有任何进程会自动切换 LED"）
+    //   当成了行动指令。这类**纯读**的问题交给 2B 模型是纯亏：
+    //   慢（5 轮 ≈ 40s）、且它会去写硬件。
+    //
+    //   这里直接读 systemd + /proc，拼一句人话。0.05s，且**不可能**改任何设备。
+    if (is_readonly_query_cached(q)) {
+        // 只列"跟这套系统有关"的服务，不是全量 systemctl（几百个 unit 念不完）
+        static const char* kUnits[] = {
+            "voice-gateway", "tts-daemon", "gimbal-tracker", "gimbal-bridge",
+            "edgevision", "edgevision-preview", "edgevision-dashboard",
+            "edgevision-dashboard-cam", "edgevision-patrol",
+        };
+        std::string running, stopped;
+        for (const char* u : kUnits) {
+            const std::string st = run_cmd(std::string("systemctl is-active ") + u + " 2>/dev/null");
+            if (st == "active") {
+                if (!running.empty()) running += "、";
+                running += u;
+            } else if (!stopped.empty()) {
+                stopped += "、";
+                stopped += u;
+            } else {
+                stopped = u;
+            }
+        }
+        // NPU 负载粗读数
+        const std::string load = run_cmd("cat /sys/kernel/debug/rknpu/load 2>/dev/null");
+        std::string npu;
+        if (!load.empty()) {
+            // 格式："NPU load:  Core0: 36%, Core1:  0%, Core2:  0%,"
+            // ★ 必须先从冒号后面开始找数字（2026-12-10 实测踩到）：
+            //   find("Core0") 定位在 'C' 上，往后跳非数字字符时会先撞上
+            //   "Core0" 里的那个 0，于是截出 "0: 36" 而不是 "36"。
+            //   正确做法：定位到 "Core0:" 之后再取数字。
+            size_t p = load.find("Core0:");
+            if (p != std::string::npos) {
+                p += 6;                                  // 跳过 "Core0:"
+                const size_t s = p;
+                while (p < load.size() && (load[p] < '0' || load[p] > '9')) ++p;
+                if (p < load.size()) {
+                    const size_t e = load.find('%', p);
+                    if (e != std::string::npos && e > p) npu = load.substr(p, e - p);
+                }
+                (void)s;
+            }
+        }
+        out = running.empty() ? "现在没有我管着的服务在跑。"
+                              : ("在跑的有：" + running + "。");
+        if (!npu.empty()) out += "NPU Core0 占 " + npu + "%。";
+        if (!stopped.empty()) out += "没在跑：" + stopped + "。";
         return true;
     }
 
@@ -2188,17 +2382,92 @@ bool try_fast_path(const std::string& q, std::string& out) {
         const std::string class_now_zh = gimbal_intent::class_zh(class_now);
         const bool started_by_us = (!dev_alive && alive);
 
+        // ═══════════════════════════════════════════════════════════════
+        //  ★ 「关闭摄像头」必须排在 hold **之前**（2026-12-11 用户实测）
+        //
+        //  踩的坑：这个分支原来在 hold 后面。而 wants_hold 的判据里有
+        //  「关闭 + 追踪动词」这一条（见 gimbal_intent.hpp 的 has_stop_verb），
+        //  于是「关闭舵机跟踪摄像头」同时满足 hold 和关摄像头，
+        //  **hold 先执行** → 云台停住、摄像头一点没释放。
+        //  用户说"关闭舵机跟踪摄像头"，得到的回复是"云台停了，pan ..."。
+        //
+        //  为什么"关摄像头"该优先：它是**更强的动作**（要停整个服务、放 UVC），
+        //  hold 只是冻结姿态。用户提到"摄像头"时意图一定是后者。
+        //
+        //  另一个必须修的点：判据原来要求句中同时出现"舵机/云台/gimbal"，
+        //  但用户说话会省略对象 ——「关闭摄像头」四个字里没有舵机/云台，
+        //  于是连云台分支都进不去，掉到 LLM 去 control_led(off)（实测发生了）。
+        //  在这套系统里"摄像头"这个对象只有一个归属（云台独占那颗 UVC），
+        //  所以省略主语时可以直接认定。
+        // ═══════════════════════════════════════════════════════════════
+        const bool close_cam_verb = has_any(q, {"关闭", "关掉", "关"});
+        const bool close_cam_obj  = has_any(q, {"摄像头", "相机"});
+        const bool close_cam_denied = gimbal_intent::has_negation(q);
+
+        if (!close_cam_denied && close_cam_verb && close_cam_obj) {
+            const std::string r = tool_control_service("gimbal", "stop");
+            const std::string active = extract_json_field(r, "active");
+            out = (active != "active")
+                ? "云台服务停了，摄像头释放出来了，NPU 也还回去了。"
+                : "停不掉，云台还在跑，得看下 gimbal-tracker 的日志。";
+            return true;
+        }
+        // 否定式：明确告诉用户"没动"，而不是落入下面的状态汇报（那会让用户以为执行了）
+        if (close_cam_denied && close_cam_obj) {
+            out = "好，不动它。云台和摄像头都保持原样。";
+            return true;
+        }
+
         // 顺序：hold 要排在 action 前面判（"别追了"里也有"追"字）。
         if (wants_hold && alive) {
             const std::string r = gimbal_ctl_query("SET MODE hold");
-            const std::string pan = extract_json_field(probe2, "pan");
-            const std::string tilt = extract_json_field(probe2, "tilt");
+            // ★ 角度必须**回读**，不能读 probe2（2026-12-11 用户实测抓到的 bug）。
+            //
+            //   原来这里读的是 probe2 —— 那是**发 SET MODE hold 之前**取的快照。
+            //   于是播报的角度永远是"停之前在哪"，而不是"停在哪儿"。
+            //   现象：用户连说两次「停止舵机跟踪」「停止舵机」，两次回复的
+            //   pan/tilt 一模一样（-3.10 / -15.40），因为都是同一个旧快照。
+            //   用户看到"两次都说停了、数字分毫不差"，自然会怀疑它根本没动过。
+            //
+            //   这和 tool_control_gimbal 里"写后回读"是同一个规矩：
+            //   **命令发出去了** 和 **状态真的变了** 是两件事，报给用户的必须是后者。
+            const std::string after = gimbal_ctl_query("GET STATUS");
+            const std::string pan  = extract_json_field(after, "pan");
+            const std::string tilt = extract_json_field(after, "tilt");
+            // ★ 回复压到 5 秒内（2026-12-10）。
+            //   原来这句 12 秒：播报期间 ASR 被 SIGSTOP，播完再进 2 秒回音窗，
+            //   等于一句话锁死 14 秒，这期间用户说的每句都被吞（日志 [25][26] 就是这么丢的）。
+            //   状态汇报不必念解释性从句，pan/tilt 保留一位小数就够。
             out = (r.rfind("OK", 0) == 0)
-                ? ("云台停在当前位置了（pan " + pan + " 度、tilt " + tilt + " 度）。"
-                   "要恢复说\"启动舵机\"或\"追人\"。")
+                ? ("云台停了，pan " + pan + " tilt " + tilt + "。")
                 : ("停住失败：" + r);
             return true;
         }
+
+        // ═══════════════════════════════════════════════════════════════
+        //  ★ 姿态动作（点头/摆头/摇头）—— 硬件做不到，**必须明确拒绝**
+        //  （2026-12-10 用户实测）
+        //
+        //  用户说「控制舵机上下点头」「控制舵机左右摆头」，
+        //  这四个字不在任何一张动作表里 → 三个 wants 全 false →
+        //  掉进"纯状态汇报"，答了句"云台在跑，pan 3.10 度…画面里没有目标"。
+        //  用户下指令，得到一份现状 —— 和「停止舵机」那次同一个病。
+        //
+        //  但正确答案不是"执行"，也不是"报现状"，而是**说清做不到 + 给可行项**：
+        //  云台只有 track/hold/home/point 四个动作，没有编排好的点头动作。
+        //  含糊地当状态询问，用户会以为是自己没说清，反复换说法试。
+        // ═══════════════════════════════════════════════════════════════
+        if (gimbal_intent::has_aim_verb(q)) {
+            out = "做不到 —— 云台只有追目标、停住、回中、指角度四个动作，"
+                  "没有点头摆头这种编排动作。"
+                  "要它动，说\"追人\"让它追，或\"回中\"回正。";
+            return true;
+        }
+
+        // ★ 「关闭舵机摄像头」的处理已上移到 hold 之前（2026-12-11）。
+        //   不能留在这里：hold 分支会先把「关闭舵机跟踪摄像头」吃掉。
+        //   上移的原因见那段注释。
+
         // ★ 纯状态切换：「启动舵机」「开始跟踪」「继续追」—— **类别不是必需信息**
         //
         //   三种情况分开说，都不能反问：
@@ -2209,7 +2478,8 @@ bool try_fast_path(const std::string& q, std::string& out) {
         //   为什么不能反问：`SET MODE track` 根本不需要 class，
         //   设备自己记着 target_cls。用户说"启动"是个状态切换，
         //   不是指认目标。反问等于假装自己不知道一件它其实知道的事。
-        if (wants_start && !wants_action && !wants_home && alive) {
+        if (wants_start && !wants_home && alive &&
+            !(wants_action && !gimbal_intent::extract_class(q).empty())) {
             if (mode_now == "track") {
                 out = "云台本来就在追踪模式，正在追" + class_now_zh + "。";
                 if (extract_json_field(probe2, "has_target") != "true")
@@ -2492,8 +2762,21 @@ bool try_fast_path(const std::string& q, std::string& out) {
     // ---- 0.5 寒暄：模型见到人就想找个理由调工具 ----
     // 实测：说"你好"，它调了 get_led_status，然后回答变成"指示灯当前心跳呼吸…"。
     // 寒暄不需要任何数据，直接在代码里答掉，既快又不可能答歪。
-    // 长度限制是护栏：避免把"你好，灯什么状态"这种带诉求的句子也吞掉。
-    if (q.size() <= 12 &&
+    //
+    // ★ 长度限制用**字符数**，不是字节数（2026-12-10 审计抓到）：
+    //   q.size() 是字节数，4 个汉字 = 12 字节，正好落进 <=12 的窗口。
+    //   于是「好的关灯」（12 字节）命中"好的" → 回"不客气"，灯根本没关。
+    //   用户下了指令，得到了道谢的回复。改成按 UTF-8 字符数算，4 个汉字就是 4。
+    auto utf8_len = [](const std::string& s) -> size_t {
+        size_t n = 0;
+        for (unsigned char c : s) if ((c & 0xC0) != 0x80) ++n;
+        return n;
+    };
+    // 服务对象谓词（和路由共用一份定义，见 gimbal_intent::has_service_object）
+    auto has_service_object_any = [](const std::string& s) {
+        return gimbal_intent::has_service_object(s);
+    };
+    if (utf8_len(q) <= 4 &&
         has_any(q, {"你好", "您好", "在吗", "嗨", "哈喽", "hello", "hi"})) {
         out = pick_variant({"我在。", "您好。", "在的。"}, seed);
         return true;
@@ -2502,7 +2785,11 @@ bool try_fast_path(const std::string& q, std::string& out) {
     // ---- 0.6 社交用语：道谢/确认不需要任何硬件 ----
     // 实测：说"谢谢"，它调了 get_system_health + get_led_status + get_patrol_status，
     // 回了一屏设备状态。礼貌用语没有信息需求，代码答掉最稳。
-    if (q.size() <= 12 &&
+    //
+    // ★ 同样按字符数（见上）；且**句中带硬件诉求时不许吞**
+    //   ——「好的关灯」「谢谢，帮我打开看板」都要能走到后面的分支。
+    if (utf8_len(q) <= 5 && !has_service_object_any(q) &&
+        !has_any(q, {"灯", "温度", "云台", "舵机", "告警", "报警"}) &&
         has_any(q, {"谢谢", "多谢", "感谢", "收到", "明白", "好的", "辛苦了", "嗯", "ok", "OK"})) {
         out = pick_variant({"不客气。", "嗯。", "好。"}, seed);
         return true;
@@ -2544,19 +2831,42 @@ bool try_fast_path(const std::string& q, std::string& out) {
             name = "voice";
         }
 
+        // ★ 别的分支的宾语优先（2026-12-10 审计）：如果没有明确的启动/停止动作，
+        //   而句中还带着温度/时间/告警/灯这类**别的分支的查询词**，
+        //   说明"看板"只是顺带提到的背景（「看看板子温度多少」），
+        //   这时不该把它当服务指令 —— 直接跳过服务分支，让后面的分支接手。
+        //   ★ 注意这里不能 `return false`：那会跳出整个 try_fast_path 掉进 LLM。
+        const bool has_other_query_obj =
+            has_any(q, {"温度", "多少度", "热不热", "几点", "什么时间",
+                        "告警", "报警", "灯"});
+        const bool has_explicit_action =
+            has_any(q, {"打开", "启动", "开启", "开始", "开一下", "开开", "开起来",
+                        "跑", "用", "切到", "换成", "来一个",
+                        "关掉", "关闭", "停掉", "停止", "别开", "别跑",
+                        "在跑吗", "开着吗", "开没开", "状态", "在运行吗",
+                        "运行了吗", "有没有开"});
+        if (!name.empty() && has_other_query_obj && !has_explicit_action) {
+            name.clear();       // 让出，交给下面的温度/时间/告警/LED 分支
+        }
+
         if (!name.empty()) {
             std::string action;
-            // 先判 stop，再判 start，最后才是 status。
+            // 先判 stop，再判 status，最后才是 start。
             // 实测踩过（2026-11-12）：说"用摄像头跑车辆检测"——这句是**祈使句**，
             // 但没有"打开/启动"字样，于是被判成 status，回了一句"摄像头看板没在运行"，
             // 用户说完指令，什么也没发生。
-            // 服务类请求默认为 start 更合理：用户提到"跑/用/切到"某个服务，
-            // 意图几乎都是"让它动起来"；真要查状态会说"在跑吗/开没开"。
+            //
+            // ★ 但"兜底当 start"是个坑（2026-12-10 审计抓到）：
+            //   句子里只要有"看板"两个字就默认去启动，
+            //   于是「看看板子温度多少」——find("看板") 在"看看板子"里命中
+            //   → 服务分支先于温度分支 → 真的把 8090 看板启动了。
+            //   用户只是想看温度。上面已经用 has_other_query_obj 挡掉了。
+            //
+            //   兜底仍然保留 start：用户说"用摄像头跑车辆检测"时没有任何动作词，
+            //   但那是明确的祈使句，必须启动（那条不能回归）。
             if (has_any(q, {"关掉", "关闭", "停掉", "停止", "别开", "别跑"}))       action = "stop";
             else if (has_any(q, {"在跑吗", "开着吗", "开没开", "状态", "在运行吗",
                                  "运行了吗", "有没有开"}))                        action = "status";
-            else if (has_any(q, {"打开", "启动", "开启", "开始", "开一下", "开开", "开起来",
-                                 "跑", "用", "切到", "换成", "来一个"}))           action = "start";
             else                                                                  action = "start";
 
             std::string obs;
@@ -2694,8 +3004,42 @@ bool try_fast_path(const std::string& q, std::string& out) {
     return false;   // 没命中：交回 LLM
 }
 
-void run_agent_turn(LLMHandle handle, RKLLMInferParam& infer, const std::string& user_query) {
+void run_agent_turn(LLMHandle handle, RKLLMInferParam& infer, const std::string& user_query_raw) {
     g_start_in_turn = 0;      // 每轮重置"已启动服务数"计数
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  ★ ASR 文本纠错：必须是本函数**第一件事**（2026-12-10）
+    //
+    //  为什么放在这里，而不是 try_fast_path 内部或 voice_gateway 里：
+    //
+    //   ① 这是**唯一的收口**。全仓只有两处调 run_agent_turn：主循环的
+    //      getline（终端/语音共用）和 argv 的一次性提问。放这里
+    //      一条通道都不漏；放 voice_gateway 则终端输入和回归脚本全漏。
+    //
+    //   ② 必须早于下面四个 g_*_in_* 标志的赋值。它们是 `user_query.find(...)`
+    //      的字面匹配 —— 如果只纠错路由、不纠错标志，就会出现
+    //      "路由进了云台分支、g_gimbal_in_turn 却是 false"，
+    //      于是 dispatch 里那道"禁止为云台调 control_service"的闸不开
+    //      → 模型可以把 Agent 自己关掉（2026-11-12 那次事故的死法）。
+    //      **纠错必须覆盖路由和守卫，否则修一半比不修更危险。**
+    //
+    //   ③ 也必须早于 LLM 分支：否则模型拿到的是"抗板"这种错字，
+    //      它会对着错字编话题，比慢更糟。
+    //
+    //  纠错表在 gimbal_intent.hpp 的 asr_fix_table()，来源是板上
+    //  journalctl 攒的真实语料，不是猜的。
+    // ═══════════════════════════════════════════════════════════════════
+    std::string user_query = user_query_raw;
+    {
+        int fixed = 0;
+        std::string corrected = gimbal_intent::asr_fix(user_query_raw, &fixed);
+        if (fixed > 0 && corrected != user_query_raw) {
+            std::cout << "🩹 [ASR 纠错] " << user_query_raw
+                      << "  →  " << corrected
+                      << "  （" << fixed << " 处）" << std::endl;
+            user_query = corrected;
+        }
+    }
 
     // ★ 这两个"本轮意图"标志必须在**任何 return 之前**赋值（2026-12-09 修）。
     //
@@ -2707,32 +3051,33 @@ void run_agent_turn(LLMHandle handle, RKLLMInferParam& infer, const std::string&
     //
     // 教训：**"本轮状态"的初始化必须无条件执行**，不能写在某个分支后面。
     // 凡是 g_xxx_in_turn 这类跨轮存活的标志，进来第一件事就是重算。
-    g_service_in_turn =
-        user_query.find("看板")     != std::string::npos ||
-        user_query.find("网关")     != std::string::npos ||
-        user_query.find("推流")     != std::string::npos ||
-        user_query.find("巡检守护") != std::string::npos ||
-        user_query.find("服务")     != std::string::npos ||
-        user_query.find("8090")     != std::string::npos ||
-        user_query.find("9000")     != std::string::npos ||
-        user_query.find("车辆检测") != std::string::npos ||
-        user_query.find("预览")     != std::string::npos ||
-        user_query.find("8080")     != std::string::npos ||
-        user_query.find("摄像头")   != std::string::npos ||
-        user_query.find("实时画面") != std::string::npos ||
-        user_query.find("舵机")     != std::string::npos ||
-        user_query.find("云台")     != std::string::npos;
+    //
+    // ★ 2026-12-10 审计：这一段原来自己写了一份字面子串表，和 try_fast_path
+    //   的服务分支、gimbal_intent 的 is_gimbal_topic 是**三份互不同步的表**。
+    //   现在统一调用 gimbal_intent::has_service_object()，只有一份定义。
+    g_service_in_turn = gimbal_intent::has_service_object(user_query) ||
+                        user_query.find("服务") != std::string::npos;
 
     // 云台专属守卫（2026-12-09）：只要本轮话题里有舵机/云台，就禁止 control_service。
     // 为什么单独一个标志而不是复用 g_service_in_turn：
     //   两者语义相反 —— g_service_in_turn 是"正在做服务操作"（它用来封灯控），
     //   g_gimbal_in_turn 是"正在做云台操作"（它用来封服务控制）。
     //   合成一个变量会让"云台"这句话把灯也封掉，超出意图。
-    g_gimbal_in_turn =
-        user_query.find("舵机") != std::string::npos ||
-        user_query.find("云台") != std::string::npos ||
-        user_query.find("伺服") != std::string::npos ||
-        user_query.find("gimbal") != std::string::npos;
+    //
+    // ★ 2026-12-10 审计抓到的**一致性 bug**：
+    //   这里原来只认 {舵机, 云台, 伺服, gimbal} 四个名词，
+    //   而 is_gimbal_topic 还认"追/跟踪/停下/回中/点头"这些**没有名词**的说法。
+    //   于是「追杯子」「停止跟踪」「启动座机（ASR 错字）」这些句子：
+    //     路由进了云台分支，g_gimbal_in_turn 却是 false
+    //     → dispatch 的闸不开 → 模型可以调 control_service(voice, start) → 自杀。
+    //   修法：守卫用**和路由完全相同的判据**（is_gimbal_topic），不再各写一份。
+    g_gimbal_in_turn = gimbal_intent::is_gimbal_topic(user_query);
+
+    // ★ 只读咨询（2026-12-10）：同样必须在**任何 return 之前**赋值，
+    //   理由和上面两个一模一样 —— 跨轮存活的标志不清零就会带到下一轮。
+    //   上次"问进程"改成写 4 次 LED，也有这一半的原因：
+    //   那一轮的 g_readonly_query 如果残留成 false，守卫就是空转。
+    g_readonly_query = is_readonly_query_cached(user_query);
 
     // 快速通道：高频固定问题绕开 LLM（实测 10 s → 0.05 s）。
     // 输出格式必须和 LLM 路径一致（用「终局汇报」标记），
@@ -2762,19 +3107,27 @@ void run_agent_turn(LLMHandle handle, RKLLMInferParam& infer, const std::string&
 
     // ReAct 递归多步循环: 只要模型还在请求 Tool Call，就持续执行并回填！
     int max_steps = 5;
-    int stall_rounds = 0;            // 连续没有触发新工具调用的轮数
-    std::string last_tools_sig;      // 上一轮实际触发的工具+参数签名
+    int stall_rounds = 0;            // 连续重复写同一台设备的轮数
+    int pure_read_rounds = 0;        // 连续"只调读工具"的轮数
+    std::string last_tools_sig;      // 上一轮的**写操作**签名
     while (max_steps-- > 0) {
         std::string observation_json;
-        std::string this_tools_sig;  // 本轮实际触发的工具+参数签名(用于连续空转判定)
+        std::string this_tools_sig;  // 本轮的写操作签名(空 = 本轮只读)
         if (dispatch_all_tool_calls(g_step_output, observation_json, &this_tools_sig)) {
-            // 连续两轮触发的是同一批相同工具+相同参数 → 模型在原地打转, 提前收束
+            // ① 连续两轮写同一个东西 → 在原地打转
             if (!this_tools_sig.empty() && this_tools_sig == last_tools_sig) {
                 stall_rounds++;
             } else {
                 stall_rounds = 0;
             }
-            last_tools_sig = this_tools_sig;
+            if (!this_tools_sig.empty()) last_tools_sig = this_tools_sig;
+
+            // ② 连续三轮**一个写都没发生**、模型还在要工具 → 它也卡住了。
+            //    2026-12-10 实测的另一种形态：模型反复 get_patrol_status，
+            //    每次都拿到同一份快照，就是不收尾（用户一个问题等 40 秒）。
+            //    读操作不限次数没意义 —— 读数不会因为多读一遍而变。
+            if (this_tools_sig.empty()) ++pure_read_rounds;
+            else                        pure_read_rounds = 0;
 
             std::cout << "🤖 [Edge Agent 推进决策 / 终局汇报]:" << std::endl;
             std::cout << "--------------------------------------------------------" << std::endl;
@@ -2786,8 +3139,12 @@ void run_agent_turn(LLMHandle handle, RKLLMInferParam& infer, const std::string&
             tool_input.prompt_input = observation_json.c_str();
             rkllm_run(handle, &tool_input, &infer, nullptr);
 
-            if (stall_rounds >= 2) {
-                std::cout << "⚠️  [Agent] 连续两轮重复调用相同工具+相同参数, 疑似原地打转, 提前收束。" << std::endl;
+            if (stall_rounds >= 1) {
+                std::cout << "⚠️  [Agent] 连续两轮重复写同一设备, 疑似原地打转, 提前收束。" << std::endl;
+                break;
+            }
+            if (pure_read_rounds >= 3) {
+                std::cout << "⚠️  [Agent] 连续 3 轮只读不写, 模型未收尾, 提前收束。" << std::endl;
                 break;
             }
         } else {
@@ -2800,6 +3157,22 @@ void run_agent_turn(LLMHandle handle, RKLLMInferParam& infer, const std::string&
     if (g_step_output.find("<tool_call>") != std::string::npos) {
         std::cout << "\n⚠️  [Agent] 工具执行轮数已达上限，任务未完成。" << std::endl;
         std::cout << "    (已连续执行 5 轮工具调用仍收到新的 <tool_call> 请求, 已停止调度, 避免无限循环)" << std::endl;
+
+        // ★ 必须有兜底人话（2026-12-10 修）。
+        //
+        //   原来这里只打一行警告就结束了，于是：
+        //     · 纯终端用户还能看到警告；
+        //     · **语音用户什么也听不到** —— voice_gateway 按"终局汇报"段解析，
+        //       而这一段全是 <tool_call>，被它的毒化逻辑整段丢弃 → 播报 0 段。
+        //   用户喊了一句，等 40 秒，然后是一片安静。这比答错更糟：
+        //   答错至少知道它在乱说，静默让人以为链路死了。
+        //
+        //   所以这里补一句真话，让任何通道都能把它念出来。
+        std::cout << "🤖 [Edge Agent 推进决策 / 终局汇报]:" << std::endl;
+        std::cout << "--------------------------------------------------------" << std::endl;
+        std::cout << "这个问题我绕进去了，连续做了好几轮操作也没得出结论。"
+                     "换个说法再问一次可能更好，比如直接问\"开发板温度多少\"。"
+                  << std::endl;
     }
 
     // 空输出兜底（2026-10-29 实测补充）：
