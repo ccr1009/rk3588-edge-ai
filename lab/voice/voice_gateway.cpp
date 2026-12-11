@@ -98,6 +98,47 @@ static bool mic_device_exists(const char* dev) {
     return access(path, R_OK) == 0;
 }
 
+// ---------------------------------------------------------------- 稳定的 ALSA 设备解析
+//
+// ★ 为什么需要（2026-12-11 实测踩到，和摄像头那次是同一个病）：
+//
+//   unit 里写死 VGW_MIC_DEV=hw:5,0。重启后：
+//     · card 5 变成了 rockchip-hdmi0（根本不是麦克风）
+//     · 两颗 USB 摄像头麦克风变成了 card 0 和 card 3
+//   → mic_device_exists() 正确地拒绝了它 → 服务每 5 秒重启一次，永远起不来。
+//
+//   **声卡编号和 /dev/videoNN 一样，取决于 USB 枚举顺序，重启就会变。**
+//   而这块板上同时接了两颗同型号 HDI Webcam（VID:PID 相同、无序列号），
+//   连 /dev/snd/by-id 都会撞车（实测 by-id 只剩一条，另一颗被覆盖）。
+//   唯一稳定的是 **by-path（按 USB 物理端口）**，它不随枚举顺序变。
+//
+//   所以允许 VGW_MIC_DEV / VGW_SPK_DEV 直接写 /dev/snd/by-path/... 的链接，
+//   启动时解析出 card 号再交给 ALSA。
+//
+//   解析很直接：那类链接的 readlink 结果是 "../controlC3"，realpath 后是
+//   /dev/snd/controlC3 —— card 号就写在文件名里。
+static std::string resolve_alsa_dev(const std::string& configured) {
+    // 不是路径形式（已经是 hw:C,D 之类）→ 原样返回，向后兼容
+    if (configured.find('/') == std::string::npos) return configured;
+
+    char real[4096];   // PATH_MAX 在部分 libc 配置下未定义，写死足够大的值
+    if (!realpath(configured.c_str(), real)) {
+        fprintf(stderr, "  [!] ALSA 配置的设备路径不存在: %s\n", configured.c_str());
+        return "";
+    }
+    // real 形如 /dev/snd/controlC3（或直接是 pcmC3D0c）
+    const char* base = strrchr(real, '/');
+    if (!base) return "";
+    ++base;
+    const char* cp = strstr(base, "C");
+    if (!cp) return "";
+    int card = atoi(cp + 1);
+    if (card < 0) return "";
+    char out[32];
+    snprintf(out, sizeof(out), "hw:%d,0", card);
+    return out;
+}
+
 // ---------------------------------------------------------------- 运行状态
 static volatile sig_atomic_t g_running = 1;
 static time_t g_active_until = 0;    // 软唤醒：激活态截止时间戳
@@ -1113,8 +1154,39 @@ static int text_mode() {
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
-    kMicDev = env_or("VGW_MIC_DEV", "hw:0,0");
-    kSpkDev = env_or("VGW_SPK_DEV", "hw:2,0");
+    // ★ ALSA 设备解析（2026-12-11）：
+    //   允许 VGW_MIC_DEV / VGW_SPK_DEV 写 /dev/snd/by-path/... 的稳定路径，
+    //   这里解析成 hw:C,D。写 hw:C,D 的旧配置原样通过，不受影响。
+    //
+    //   为什么必须做：写死编号时，重启后 card 号一变，
+    //   服务就会每 5 秒重启一次、日志无限刷，而"看起来一切配置都对"。
+    //   这和 /dev/videoNN 是同一个病 —— 那边已经改成 by-path 了，这边保持一致。
+    static std::string s_mic_resolved, s_spk_resolved;
+    {
+        const char* mic_cfg = env_or("VGW_MIC_DEV", "hw:0,0");
+        const char* spk_cfg = env_or("VGW_SPK_DEV", "hw:2,0");
+
+        s_mic_resolved = resolve_alsa_dev(mic_cfg);
+        s_spk_resolved = resolve_alsa_dev(spk_cfg);
+
+        if (s_mic_resolved.empty()) {
+            logf("✗ 麦克风设备解析失败: %s（检查 /dev/snd/by-path/ 下是否存在）", mic_cfg);
+            return 1;
+        }
+        if (s_spk_resolved.empty()) {
+            logf("✗ 扬声器设备解析失败: %s", spk_cfg);
+            return 1;
+        }
+        // 只有"配置的是路径"时才打这行，避免旧配置刷屏
+        if (std::string(mic_cfg).find('/') != std::string::npos ||
+            std::string(spk_cfg).find('/') != std::string::npos) {
+            logf("ALSA 设备解析: MIC %s → %s | SPK %s → %s",
+                 mic_cfg, s_mic_resolved.c_str(),
+                 spk_cfg, s_spk_resolved.c_str());
+        }
+        kMicDev = s_mic_resolved.c_str();
+        kSpkDev = s_spk_resolved.c_str();
+    }
 
     struct sigaction sa{};
     sa.sa_handler = on_signal;
