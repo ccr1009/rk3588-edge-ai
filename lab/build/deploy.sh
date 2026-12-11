@@ -26,6 +26,12 @@ RESTART=0
 case "$TARGET" in
   agent)
     SRC="$LAB/agent/rkllm_embodied_agent.cpp"
+    # ★ 头文件必须一起同步（2026-12-10 踩到）。
+    #   原来只 scp 一个 .cpp，而 agent 的逻辑有相当一部分在 include 的头文件里
+    #   （gimbal_intent.hpp / 其他本地头）。改了头文件却只传 .cpp，
+    #   板上编译**仍然用旧头**，编出来的二进制是"看起来更新了、行为没变"——
+    #   比编译失败更难查：文件时间变了，人以为已经生效。
+    HEADERS="$LAB/agent/gimbal_intent.hpp"
     REMOTE_DIR="/root/rkllm_deploy"
     REMOTE_SRC="$REMOTE_DIR/rkllm_embodied_agent.cpp"
     BIN="$REMOTE_DIR/rkllm_embodied_agent_p0"
@@ -35,6 +41,7 @@ case "$TARGET" in
     ;;
   gateway)
     SRC="$LAB/voice/voice_gateway.cpp"
+    HEADERS=""
     REMOTE_DIR="/root"
     REMOTE_SRC="/root/voice_gateway.cpp"
     BIN="/root/voice_gateway"
@@ -52,15 +59,49 @@ esac
 echo "→ 同步 $(basename "$SRC") → $HOST:$REMOTE_SRC"
 $SCP "$SRC" "$HOST:$REMOTE_DIR/__upload.tmp" || { echo "✗ 上传失败"; exit 1; }
 
+# 依赖头文件：先传成 .hpp.tmp，编译成功后才改名覆盖（和 .cpp 同一套"先编译后替换"原则）。
+if [ -n "${HEADERS:-}" ]; then
+  for h in $HEADERS; do
+    [ -f "$h" ] || { echo "✗ 找不到头文件: $h"; exit 1; }
+    echo "→ 同步 $(basename "$h") → $HOST:$REMOTE_DIR/$(basename "$h")"
+    $SCP "$h" "$HOST:$REMOTE_DIR/__$(basename "$h").tmp" || { echo "✗ 头文件上传失败"; exit 1; }
+  done
+fi
+
 echo "→ 板上编译（编译失败会保留旧二进制）"
+# 注意：编译用的是**新头文件的临时名**。这里先做一次"预装"，
+# 把 .tmp 改名到位再去编译 —— 否则板上 include 的还是旧头。
+# 为保持"失败可回滚"，先把旧头备份成 .bak。
+if [ -n "${HEADERS:-}" ]; then
+  for h in $HEADERS; do
+    b="$(basename "$h")"
+    $SSH "cd '$REMOTE_DIR' && [ -f '$b' ] && cp -f '$b' '__$b.bak' || true; \
+          mv -f '__$b.tmp' '$b'"
+  done
+fi
+
 $SSH "cd '$REMOTE_DIR' && \
   tr -d '\r' < __upload.tmp > __build.cpp && \
   g++ $CXXFLAGS __build.cpp $LINK -o __build.bin 2>&1" | head -20
 
 if ! $SSH "[ -x '$REMOTE_DIR/__build.bin' ]"; then
   echo "✗ 编译失败，旧二进制未动"
+  # 头文件回滚：把 .bak 还原，避免板上留下"头已换、二进制没换"的错配
+  if [ -n "${HEADERS:-}" ]; then
+    for h in $HEADERS; do
+      b="$(basename "$h")"
+      $SSH "cd '$REMOTE_DIR' && [ -f '__$b.bak' ] && mv -f '__$b.bak' '$b' || true"
+    done
+  fi
   $SSH "rm -f '$REMOTE_DIR/__upload.tmp' '$REMOTE_DIR/__build.cpp'"
   exit 1
+fi
+
+if [ -n "${HEADERS:-}" ]; then
+  for h in $HEADERS; do
+    b="$(basename "$h")"
+    $SSH "rm -f '$REMOTE_DIR/__$b.bak'"
+  done
 fi
 
 $SSH "cd '$REMOTE_DIR' && mv -f __build.bin '$BIN' && mv -f __build.cpp '$REMOTE_SRC' && \
