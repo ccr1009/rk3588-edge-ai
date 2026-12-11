@@ -2877,7 +2877,25 @@ static void* thread_b_infer(void* arg) {
         }
 
         const bool track_mode = (cs.mode == GM_TRACK);
-        if (!track_mode) has_target = false;
+        if (!track_mode) {
+            has_target = false;
+            // ★ locked 也必须一起清（2026-12-11 修）。
+            //
+            //   locked 只在下面 track_mode 分支里（2912 / 2937 行）被赋值，
+            //   一旦切到 hold/home/manual，那个分支整段都不执行 ——
+            //   于是 locked 永远停在进入 hold 之前的最后一帧值 true。
+            //
+            //   实测现象：说「停止舵机跟踪」→ mode 正确变成 hold、sent 不再增长
+            //   （确实没再下发指令），但 GET STATUS 同时报
+            //       mode=hold  locked=true  has_target=false
+            //   两个字段自相矛盾。下游读到 locked=true 会认为"仍锁着目标"，
+            //   于是「停了」和「还在追」两种说法都能自圆其说 —— 用户看到的
+            //   就是"舵机没有正常停止"。
+            //
+            //   locked 的语义是"当前帧锁定了目标"，不是"曾经锁定过"。
+            //   不追的时候就该是 false。
+            locked = false;
+        }
 
         if (px->gimbal_on && track_mode) {
             if (has_target) {
