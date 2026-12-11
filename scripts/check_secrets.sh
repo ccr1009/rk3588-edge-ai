@@ -29,6 +29,8 @@ fi
 
 SCAN_HISTORY=0
 [ "${1:-}" = "--all" ] && SCAN_HISTORY=1
+DUMP_IDENTITY=0
+[ "${1:-}" = "--dump-identity-rules" ] && DUMP_IDENTITY=1
 
 # ---------------------------------------------------------------------------
 # 规则表
@@ -51,20 +53,47 @@ RULES=(
 
 # ---------------------------------------------------------------------------
 # 身份信息规则表（2026-12-11 新增）
-#   起因：公开仓库的 demo 看板与 docs 里写着「南科大 (SUSTech) · 陈创荣」，
+#   起因：公开仓库的看板页与文档里写着真实学校名与姓名，
 #   有人看完仓库就能反推本人在读学校与姓名。
 #   与 RULES 分开：下面的 docs/archive 白名单只该豁免凭据类（历史归档保留当时上下文），
 #   不应顺带豁免身份信息。
 # ---------------------------------------------------------------------------
-IDENTITY_RULES=(
-    '南方科技大学|南科大|SUSTech|在读学校'
-    '广州大学|本科学校'
-    '陈创荣|本人姓名'
-    '汕头|金中|濠江|籍贯/高中'
-    '黄波|先进院|siat\.ac\.cn|导师与所在单位'
-    '(^|[^0-9])0854([^0-9]|$)|(^|[^0-9])2029 ?届|(^|[^0-9])2026 ?级|学历年份可反查信息'
-    'C:/Users/15354|本机用户目录'
+# 规则用 base64 存放，**不是故弄玄虚** —— 本脚本自己要进公开仓库，
+# 而直接把真实学校名、姓名写成规则字面量，本身就是一次泄漏（上一版就是这么漏的）。
+# 当然这只是「不让扫描器反成泄漏源」，不是加密：谁想还原都能还原。
+# 真要查某条规则长什么样，跑：
+#   bash scripts/check_secrets.sh --dump-identity-rules
+IDENTITY_RULES_B64=(
+    "5Y2X5pa556eR5oqA5aSn5a2mfOWNl+enkeWkp3xTVVNUZWNo"
+    "5bm/5bee5aSn5a2m"
+    "6ZmI5Yib6I2j"
+    "5rGV5aS0fOmHkeS4rXzmv6DmsZ8="
+    "6buE5rOifOWFiOi/m+mZonxzaWF0XC5hY1wuY24="
+    "KF58W14wLTldKTA4NTQoW14wLTldfCQpfChefFteMC05XSkyMDI5ID/lsYp8KF58W14wLTldKTIwMjYgP+e6pw=="
+    "QzovVXNlcnMvMTUzNTQ="
 )
+IDENTITY_DESCS=(
+    "在读学校"
+    "本科学校"
+    "本人姓名"
+    "籍贯/高中"
+    "导师与所在单位"
+    "学历年份可反查信息"
+    "本机用户目录"
+)
+
+IDENTITY_RULES=()
+for i in "${!IDENTITY_RULES_B64[@]}"; do
+    IDENTITY_RULES+=("$(printf '%s' "${IDENTITY_RULES_B64[$i]}" | base64 -d)|${IDENTITY_DESCS[$i]}")
+done
+unset IDENTITY_RULES_B64 IDENTITY_DESCS
+
+if [ "$DUMP_IDENTITY" = "1" ]; then
+    for r in "${IDENTITY_RULES[@]}"; do
+        printf '  [%s]  %s\n' "${r##*|}" "${r%|*}"
+    done
+    exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # 白名单：允许出现的文件（历史归档、本脚本自身）
@@ -110,7 +139,7 @@ scan() {
     for entry in "${_rules[@]}"; do
         # 模式在前、说明在最后一个 | 之后。
         # 注意不能用 ${entry%%|*} —— 它从**第一个** | 开始截，
-        # 会把「南方科技大学|南科大|SUSTech|在读学校」只当成第一个词。
+        # 会把多关键词规则只当成第一个词。
         pattern="${entry%|*}"
         desc="${entry##*|}"
 
