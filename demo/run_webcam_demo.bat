@@ -4,7 +4,7 @@ title EdgeVision-Pro: Live Webcam 3D & BEV Perception Demo
 color 0B
 echo =======================================================================
 echo          EdgeVision-Pro: 电脑摄像头实时 3D 感知与鸟瞰雷达演示
-echo                    作者: 陈创荣 (ccr1009)
+echo                    作者: ccr1009
 echo =======================================================================
 echo.
 echo [*] 正在连接电脑摄像头 (Camera 0) 并加载 ONNX 3D BEV 推理网关...

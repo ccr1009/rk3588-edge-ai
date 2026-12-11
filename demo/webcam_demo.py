@@ -42,7 +42,7 @@ def find_model_path():
 def main():
     print("==================================================================")
     print("      EdgeVision-Pro: Live PC Webcam 3D & BEV Perception Demo     ")
-    print("               南科大 (SUSTech) · 陈创荣 (ccr1009)                 ")
+    print("                     ccr1009 · EdgeVision-Pro                      ")
     print("==================================================================")
 
     model_path = find_model_path()

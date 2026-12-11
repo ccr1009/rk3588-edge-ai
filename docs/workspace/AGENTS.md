@@ -72,7 +72,7 @@
 ---
 
 ## 0. 一句话
-一名**广州大学物联网工程本科、南方科技大学电子信息研一硕士**，手里有一块 **RK3588 开发板**，研究与求职方向为 **Linux 应用开发 + 端侧推理部署 + Edge Agent 应用开发**，目标冲刺 **大湾区（大疆/华为/地平线/汇川/比亚迪/机器人新贵）端侧 AI 部署与嵌入式 Linux 研发岗**。
+一名**电子信息硕士在读（本科物联网工程）**，手里有一块 **RK3588 开发板**，研究与求职方向为 **Linux 应用开发 + 端侧推理部署 + Edge Agent 应用开发**，目标冲刺 **大湾区（大疆/华为/地平线/汇川/比亚迪/机器人新贵）端侧 AI 部署与嵌入式 Linux 研发岗**。
 
 ## 1. 目录结构(本项目根)
 ```
@@ -300,8 +300,8 @@ D:\a研究生\项目\rk3588项目\
     - **红线表**（绝对不能说出口）：端到端 18ms / 三核 150+ FPS / 功耗 9.5W / DMA-BUF 零拷贝 / RGA 硬件 CSC / RTSP-H.264 硬解 / 4 路 1080P / ByteTrack 进 C++ / 余弦 0.9965 当精度
     - **commit**：`c54f8d6 docs: 面试冲刺材料补齐(W5/W6 + 冲刺计划 + 诚实边界修正)`（6 文件）→ `576859f` CURRENT_STATUS 转面试状态 → `caf91f6` 统一跨文档口径(9 条矛盾) → `7350550` 补齐演示指标区间口径 → 仓库 **ahead 10**
   - ✅ **实习简历定稿双版本 v12 生成（2026-10-26，DOCX/PDF 双格式 Exactly 1 Page）**：
-    - **端侧部署版**：`docs/陈创荣_端侧AI部署_研一实习简历_v12.docx` 与 `.pdf`（生成器 `docs/_build_resume_v12.py`），主打 DFL-Free 算子图手术、COCO128 INT8 真 mAP、MPP 硬解与 Qwen3.5-2B 单板 Tool Calling 具身 Agent。
-    - **Linux应用开发版**：`docs/陈创荣_Linux应用开发_研一实习简历_v12.docx` 与 `.pdf`（生成器 `docs/_build_resume_linux_v12.py`），技能重排突出 C++/并发/Socket网络/系统服务/外设驱动/构建优化；项目语言转换为系统工程（有界队列0丢帧、定长帧二进制推流、背压防积压、CPU Cache 命中优化、CMake -O3 重构、驱动版本倒挂排错）；AI 压至异构计算壁垒加分项。
+    - **端侧部署版**：`docs/resumes/<端侧AI部署_实习简历_v12>.docx` 与 `.pdf`（生成器 `docs/_build_resume_v12.py`），主打 DFL-Free 算子图手术、COCO128 INT8 真 mAP、MPP 硬解与 Qwen3.5-2B 单板 Tool Calling 具身 Agent。
+    - **Linux应用开发版**：`docs/resumes/<Linux应用开发_实习简历_v12>.docx` 与 `.pdf`（生成器 `docs/_build_resume_linux_v12.py`），技能重排突出 C++/并发/Socket网络/系统服务/外设驱动/构建优化；项目语言转换为系统工程（有界队列0丢帧、定长帧二进制推流、背压防积压、CPU Cache 命中优化、CMake -O3 重构、驱动版本倒挂排错）；AI 压至异构计算壁垒加分项。
     - 严格单页 A4（Word COM 自动化核验两版均为 `Total Pages: 1`）。
   - ✅ **`rkllm_init failed` 根因定位+修复工具（2026-10-26 晚，用户报错驱动的排障）**：
     - **现象**：`/root/rkllm_deploy/rkllm_embodied_agent` 加载 Qwen3.5-2B 报 `failed to allocate handle, ret: -1, errno: 14, errstr: Bad address` / `failed to malloc npu memory, size: 205799424, flags: 0x2` / `rkllm_init failed: -1`，但同一二进制两天前能正常跑。
