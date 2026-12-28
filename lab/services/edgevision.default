@@ -19,4 +19,5 @@
 #
 # 注意：同时只应该有一个进程持有该设备。8080 预览（edgevision-preview）
 # 和双目 stereo3d 右目都用 video83，与网关同开会抢设备。
-GATEWAY_CAM=/dev/video83
+# 按 USB 物理口固定设备。换接线后核对 /dev/v4l/by-path/。
+GATEWAY_CAM=/dev/v4l/by-path/platform-fc880000.usb-usb-0:1.2:1.0-video-index0

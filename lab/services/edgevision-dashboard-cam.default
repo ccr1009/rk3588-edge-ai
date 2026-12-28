@@ -6,5 +6,6 @@
 #
 # 2026-11-11 起 cam1(/dev/video81) 已物理移除（设备节点都不存在），
 # 板上只剩 cam2(/dev/video83)，因此默认用它。
-DASH_CAM=/dev/video83
+# 按 USB 物理口固定设备。换接线后核对 /dev/v4l/by-path/。
+DASH_CAM=/dev/v4l/by-path/platform-fc880000.usb-usb-0:1.2:1.0-video-index0
 DASH_PORT=8090

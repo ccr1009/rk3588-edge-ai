@@ -7,5 +7,6 @@
 # 因此默认用 cam2。cam1 修好后把 PREVIEW_CAM 改回 /dev/video81。
 #
 # ⚠️ 与 edgevision.service（9000 网关）抢同一个摄像头设备，不能同时开。
-PREVIEW_CAM=/dev/video83
+# 按 USB 物理口固定设备。换接线后核对 /dev/v4l/by-path/。
+PREVIEW_CAM=/dev/v4l/by-path/platform-fc880000.usb-usb-0:1.2:1.0-video-index0
 PREVIEW_CONF=0.25

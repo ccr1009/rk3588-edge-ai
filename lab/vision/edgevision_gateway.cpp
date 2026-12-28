@@ -1,3 +1,5 @@
+#include <atomic>
+#include "detection_broadcast.hpp"
 #include <iostream>
 #include <vector>
 #include <queue>
@@ -56,24 +58,22 @@ struct RawFrame {
 // -------------------------------------------------------------
 // 3. 全局共享资源与线程安全队列
 // -------------------------------------------------------------
-static volatile sig_atomic_t g_running = 1;
+static_assert(std::atomic<bool>::is_always_lock_free);
+static std::atomic<bool> g_running{true}, g_failed{false};
+static edgevision::DetectionBroadcast g_stream;
+
+static void fail_gateway() {
+    g_failed = true;
+    g_running = false;
+}
 
 // 待推理图像队列（削峰填谷）
 static std::queue<RawFrame> g_raw_queue;
 static pthread_mutex_t g_raw_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_raw_cond = PTHREAD_COND_INITIALIZER;
 
-// 推流结果队列
-static std::queue<FrameResult> g_stream_queue;
-static pthread_mutex_t g_stream_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_stream_cond = PTHREAD_COND_INITIALIZER;
-
 // 共享的 RKNN 模型二进制数据
 static std::vector<char> g_model_data;
-
-// 客户端 Socket FD (-1 表示无客户端连入)
-static int g_client_fd = -1;
-static pthread_mutex_t g_client_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // -------------------------------------------------------------
 // 4. 辅助函数：信号处理、模型加载与 letterbox 预处理
@@ -81,8 +81,6 @@ static pthread_mutex_t g_client_lock = PTHREAD_MUTEX_INITIALIZER;
 void handle_signal(int sig) {
     if (sig == SIGINT || sig == SIGTERM) {
         g_running = 0;
-        pthread_cond_broadcast(&g_raw_cond);
-        pthread_cond_broadcast(&g_stream_cond);
     }
 }
 
@@ -173,6 +171,7 @@ void* camera_producer_thread(void* arg) {
     cv::VideoCapture cap(dev_path, cv::CAP_V4L2);
     if (!cap.isOpened()) {
         std::cerr << "[-] [CamThread] 无法打开摄像头 " << dev_path << "，请检查设备节点！\n";
+        fail_gateway();
         return nullptr;
     }
 
@@ -182,26 +181,35 @@ void* camera_producer_thread(void* arg) {
     cap.set(cv::CAP_PROP_FPS, 30); // 显式请求 30 FPS，打破 V4L2 默认 20 FPS 锁帧限制
 
     // 硬件级优化：关闭自动曝光优先降帧，锁定 30 FPS 恒定输出
-    char cmd[128];
-    snprintf(cmd, sizeof(cmd), "v4l2-ctl -d %s --set-ctrl=exposure_auto_priority=0 >/dev/null 2>&1", dev_path);
-    system(cmd);
+    char dev[4096];
+    if (realpath(dev_path, dev) && !strncmp(dev, "/dev/video", 10) &&
+        strspn(dev + 10, "0123456789") == strlen(dev + 10)) {
+        const auto cmd = std::string("v4l2-ctl -d ") + dev +
+            " --set-ctrl=exposure_auto_priority=0 >/dev/null 2>&1";
+        system(cmd.c_str());
+    }
 
     // 硬件预热：丢弃前 15 帧，确保自动曝光 (AE) 充分收敛
     // ★ 这 15 帧同样在解 MJPEG，同样会抛 —— 必须用 cam_read() 而不是裸 `cap >>`。
     std::cout << "[CamThread] 摄像头已开启，正在预热 15 帧自动曝光...\n";
     cv::Mat warm_mat;
-    for (int i = 0; i < 15; ++i) {
+    for (int i = 0; i < 15 && g_running; ++i) {
         if (!cam_read(cap, warm_mat)) usleep(2000);
     }
     std::cout << "[CamThread] 摄像头预热完成，开始实时抓拍推流！\n";
 
     uint32_t frame_id = 0;
     cv::Mat bgr_mat, lb_mat, rgb_mat;
-
+    int reopen_attempts = 0;
     while (g_running) {
         if (!cam_read(cap, bgr_mat)) {
             // 连续坏帧到阈值 → 管道已不可信，重开设备（先 release 避免独占冲突）
             if (g_cam_consec_fail >= CAM_REOPEN_AFTER) {
+                if (++reopen_attempts > 3) {
+                    std::cerr << "camera unavailable after 3 reopens\n";
+                    fail_gateway();
+                    break;
+                }
                 g_cam_reopens++;
                 std::cerr << "[CamThread] [!] 连续 " << g_cam_consec_fail
                           << " 帧读不出，第 " << g_cam_reopens << " 次重开 " << dev_path << "\n";
@@ -223,6 +231,7 @@ void* camera_producer_thread(void* arg) {
             continue;
         }
 
+        reopen_attempts = 0;
         frame_id++;
 
         // 标准 letterbox 预处理并转换为 RGB
@@ -269,23 +278,30 @@ void* npu_worker_thread(void* arg) {
     RKNNEngineDflFree engine;
     if (!engine.init_from_memory(g_model_data.data(), g_model_data.size(), core)) {
         std::cerr << "[-] [NPU Core #" << core_id << "] 引擎初始化失败!\n";
+        fail_gateway();
         return nullptr;
     }
     std::cout << "[NPU Core #" << core_id << "] 引擎就绪(物理核硬绑定)\n";
-
+    unsigned failures = 0;
     while (g_running) {
         RawFrame frame;
         pthread_mutex_lock(&g_raw_lock);
         while (g_raw_queue.empty() && g_running)
             pthread_cond_wait(&g_raw_cond, &g_raw_lock);
-        if (!g_running && g_raw_queue.empty()) { pthread_mutex_unlock(&g_raw_lock); break; }
+        if (!g_running) { pthread_mutex_unlock(&g_raw_lock); break; }
         frame = std::move(g_raw_queue.front());
         g_raw_queue.pop();
         pthread_mutex_unlock(&g_raw_lock);
 
         std::vector<Detection> dets;
         auto t0 = std::chrono::steady_clock::now();
-        engine.run_inference(frame.rgb_data.data(), 640, 640, dets);
+        if (!engine.run_inference(frame.rgb_data.data(), 640, 640, dets)) {
+            std::cerr << "RKNN failed core=" << core_id << " frame=" << frame.frame_id
+                      << " consecutive=" << ++failures << "\n";
+            if (failures >= 3) fail_gateway();
+            continue;  // 不把推理失败当成一帧无人
+        }
+        failures = 0;
         auto t1 = std::chrono::steady_clock::now();
         double latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -317,102 +333,13 @@ void* npu_worker_thread(void* arg) {
             res.boxes[i].h = ry2 - ry1;
         }
 
-        pthread_mutex_lock(&g_stream_lock);
-        // 防积压：结果队列最多保留 2 帧，若上位机消费慢或断开，果断丢弃旧帧保实时性
-        while (g_stream_queue.size() >= 2) {
-            g_stream_queue.pop();
-        }
-        g_stream_queue.push(res);
-        pthread_cond_signal(&g_stream_cond);
-        pthread_mutex_unlock(&g_stream_lock);
+        if (g_running && !g_stream.publish(res)) fail_gateway();
 
         if (frame.frame_id % 15 == 0)
             std::cout << "  [NPU Core #" << core_id << "] " << latency_ms
                       << " ms | 帧 #" << frame.frame_id << " | 检出 " << dets.size() << " 目标\n";
     }
     std::cout << "[NPU Core #" << core_id << "] 引擎已释放\n";
-    return nullptr;
-}
-
-// -------------------------------------------------------------
-// 7. TCP 网络推流服务线程
-// -------------------------------------------------------------
-void* tcp_streamer_thread(void* arg) {
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    int opt = 1;
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    addr.sin_addr.s_addr = INADDR_ANY;
-
-    bind(server_fd, (sockaddr*)&addr, sizeof(addr));
-    listen(server_fd, 5);
-
-    std::cout << "[TCP Server] 推流网关已在端口 " << PORT << " 监听就绪！\n";
-
-    // 迎宾子循环（支持重连）
-    while (g_running) {
-        timeval tv{1, 0}; // 1秒超时，便于检测 g_running
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(server_fd, &fds);
-        int sel = select(server_fd + 1, &fds, nullptr, nullptr, &tv);
-        if (sel <= 0) continue;
-
-        sockaddr_in client_addr{};
-        socklen_t client_len = sizeof(client_addr);
-        int c_fd = accept(server_fd, (sockaddr*)&client_addr, &client_len);
-        if (c_fd < 0) continue;
-
-        std::cout << "\n[+] [上位机连入] 电脑客户端已成功建立 TCP 推流通道！\n";
-
-        // 连入瞬间清空历史积压帧，保证上位机收到的第一帧就是最新鲜的实时帧
-        pthread_mutex_lock(&g_stream_lock);
-        while (!g_stream_queue.empty()) {
-            g_stream_queue.pop();
-        }
-        pthread_mutex_unlock(&g_stream_lock);
-
-        pthread_mutex_lock(&g_client_lock);
-        g_client_fd = c_fd;
-        pthread_mutex_unlock(&g_client_lock);
-
-        // 数据发送子循环
-        while (g_running) {
-            FrameResult result;
-
-            pthread_mutex_lock(&g_stream_lock);
-            while (g_stream_queue.empty() && g_running && g_client_fd != -1) {
-                pthread_cond_wait(&g_stream_cond, &g_stream_lock);
-            }
-
-            if (!g_running || g_client_fd == -1) {
-                pthread_mutex_unlock(&g_stream_lock);
-                break;
-            }
-
-            result = g_stream_queue.front();
-            g_stream_queue.pop();
-            pthread_mutex_unlock(&g_stream_lock);
-
-            // 定长直推定长结构体 (248 字节)
-            ssize_t bytes_sent = send(c_fd, &result, sizeof(result), MSG_NOSIGNAL);
-            if (bytes_sent <= 0) {
-                std::cerr << "[-] [TCP Server] 上位机断开连接。\n";
-                break;
-            }
-        }
-
-        close(c_fd);
-        pthread_mutex_lock(&g_client_lock);
-        g_client_fd = -1;
-        pthread_mutex_unlock(&g_client_lock);
-    }
-
-    close(server_fd);
-    std::cout << "[TCP Server] 网络推流服务已关闭。\n";
     return nullptr;
 }
 
@@ -447,27 +374,35 @@ int main(int argc, char* argv[]) {
     }
     std::cout << "[+] 模型加载成功，大小: " << g_model_data.size() / 1024 / 1024 << " MB\n";
 
-    // 2. 启动 TCP 推流服务端线程
-    pthread_t streamer_tid;
-    pthread_create(&streamer_tid, nullptr, tcp_streamer_thread, nullptr);
-
-    // 3. 启动 NPU 3核并发工作线程
-    pthread_t worker_tids[3];
+    // 端口冲突时在加载相机、NPU 之前退出，不能让另一个监听者冒充本服务。
+    if (!g_stream.start(PORT)) return 1;
+    pthread_t workers[3], camera;
     int core_ids[3] = {0, 1, 2};
-    for (int i = 0; i < 3; ++i) {
-        pthread_create(&worker_tids[i], nullptr, npu_worker_thread, &core_ids[i]);
+    int started = 0;
+    for (; started < 3 && g_running; ++started) {
+        int rc = pthread_create(&workers[started], nullptr, npu_worker_thread, &core_ids[started]);
+        if (rc) {
+            std::cerr << "worker: " << strerror(rc) << "\n";
+            fail_gateway();
+            break;
+        }
     }
-
-    // 4. 启动摄像头生产者线程
-    pthread_t cam_tid;
-    pthread_create(&cam_tid, nullptr, camera_producer_thread, (void*)dev_path);
-
-    // 等待所有线程有序退出
-    pthread_join(cam_tid, nullptr);
-    for (int i = 0; i < 3; ++i) {
-        pthread_join(worker_tids[i], nullptr);
+    bool camera_started = false;
+    if (g_running) {
+        int rc = pthread_create(&camera, nullptr, camera_producer_thread, (void*)dev_path);
+        if (rc) {
+            std::cerr << "camera: " << strerror(rc) << "\n";
+            fail_gateway();
+        } else camera_started = true;
     }
-    pthread_join(streamer_tid, nullptr);
+    // 信号处理器只改无锁标志。主线程持锁唤醒，避免信号打断 cond_wait 时死锁。
+    while (g_running) usleep(50000);
+    pthread_mutex_lock(&g_raw_lock);
+    pthread_cond_broadcast(&g_raw_cond);
+    pthread_mutex_unlock(&g_raw_lock);
+    if (camera_started) pthread_join(camera, nullptr);
+    for (int i = 0; i < started; ++i) pthread_join(workers[i], nullptr);
+    if (g_failed) return 1;
 
     std::cout << "=========================================================\n";
     std::cout << "[System] 全链路网关安全关闭，所有硬件/显存/网络已优雅归位！\n";

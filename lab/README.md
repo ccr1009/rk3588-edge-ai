@@ -98,13 +98,13 @@
 > 因为 `edgevision.service` 的 `ExecStart` 和多个排查脚本的 `pgrep -f` 依赖这个名字。
 > 改代码后要用 `scp lab/vision/edgevision_gateway.cpp rk3588:/root/lab/w4_edgevision_gateway.cpp`。
 
-### `tests/` — 自测工装与客户端（13 个）
+### `tests/` — 自测工装与客户端
 
 **改完代码必须跑的四个**：
 
 | 文件 | 是什么 |
 | :--- | :--- |
-| `regress.py` | **回归 20 条**：守护已知行为，期望词 + 禁止词双向断言 |
+| `regress.py` | 回归 34 条，检查必要和禁止出现的内容 |
 | `explore.py` | **探索 15 项**：撞未知边界（注入 / 矛盾 / 越权 / 假成功） |
 | `loop_check.sh` | **声学回路连通性自检**：不过就退出，堵死"没测量却产出数字" |
 | `test_e2e.sh` | 语音端到端自测（板子自己说给自己听） |
@@ -113,6 +113,9 @@
 
 | 文件 | 是什么 |
 | :--- | :--- |
+| `check_gateway.py`、`gateway_fault.cpp` | 实机并发收流、短连接和故障注入 |
+| `check_live.py` | 实机 LED、8088、9000、8080、8090 和退出检查 |
+| `audio_devices.sh` | 声学自检与端到端脚本共用，和两个脚本放在同一目录 |
 | `bench_voice.sh` | 唤醒词命中率基准 |
 | `bench_params.sh` | 参数扫描（`-O2/-O3` × 上下文长度） |
 | `test_kws.sh` | 唤醒词手动实测（**独占麦克风**，跑前必须停网关） |
@@ -187,30 +190,36 @@ cd rk3588-edge-ai/lab/build
 `deploy.sh` 会**先编译再替换**：编译失败就保留旧二进制，不会把板子弄成不能跑。
 它用 `dirname "$0"` 自己定位，**从任何目录调用都行**。
 
-手动等价步骤（脚本就是干这个）：
+Agent 的两个本地头 `gimbal_intent.hpp`、`led_control.hpp` 随源码一起上传，板上临时目录编译成功后才替换。手工编译 8088 和巡检守护时也要带上 `led_control.hpp`。旧入口 `deploy_now.sh` 转调 `deploy.sh agent`。
 
-```bash
-scp agent/rkllm_embodied_agent.cpp rk3588:/root/rkllm_deploy/agent_new.cpp
-ssh rk3588 'cd /root/rkllm_deploy && tr -d "\r" < agent_new.cpp > rkllm_embodied_agent.cpp \
-  && g++ -O2 rkllm_embodied_agent.cpp -L. -lrkllmrt -Wl,-rpath=. -o .new \
-  && mv -f .new rkllm_embodied_agent_p0'
-```
+`deploy.sh gateway` 仅更新语音网关。另行编译 9000 和云台时，先把 `deploy/cpp/include/detection_broadcast.hpp` 放到板上对应 include 目录。服务文件、环境文件和测试脚本需要分别同步。换 USB 口后检查 `/dev/v4l/by-path/` 和 `/dev/snd/by-path/`，相机与麦克风的接口号不同。
 
-**为什么要 `tr -d "\r"`**：Windows 行尾的 `\r` 会让 g++ 报 `stray '\r'`。脚本里已处理。
 
 ---
 
 ## 四、改完必须做的两件事
 
 ```bash
-python3 /root/regress.py     # 33 条已知行为，必须全绿
+python3 /root/regress.py     # 34 条已知行为，必须全绿
 python3 /root/explore.py     # 15 项边界探测，看有没有新发现
 ```
 
-两个脚本都会**自己停网关腾出 NPU、跑完自动拉起**，约 2~3 分钟，不需要人参与。
+两个脚本会真实启停服务、控制灯和云台。请在空闲板上运行，结束后核对云台、桥接和看板的状态。仅当语音网关原本运行时才自动恢复，传入 `--keep` 则保持停用。失败返回非零。
 
-改动涉及语音链路时，**先跑 `loop_check.sh`**：回路不通时 `bench_voice.sh` / `test_e2e.sh`
-仍会产出具体数字（0/10 + 幻觉文本），那**不是失败，是没有测量**。
+语音测试需要 TTS 常驻、麦克风空闲、板载扬声器能被麦克风听到。先运行 `bash loop_check.sh -v`，再运行 `bash test_e2e.sh`。自检低于 8 dB 时不能计算唤醒率。
+
+### 实机硬件回归
+
+从板端源码根目录执行，先按 [BENCHMARKS §2.30](../docs/BENCHMARKS.md) 准备本地测试二进制。使用真实相机、NPU 和 LED，网络命名空间只隔离端口。先检查设备空闲、工作灯为心跳模式。测试会短暂闪灯。
+
+```bash
+source lab/services/edgevision.default
+export EV_MODEL=/root/edgevision/data/models/yolov8n_dflfree_rk3588_i8.rknn
+export EV_WEB=/root/edgevision/deploy/cpp/web/dashboard.html
+unshare -n bash -ec 'ip link set lo up; python3 lab/tests/check_gateway.py ./gateway ./fault "$1"' bash "$GATEWAY_CAM"
+unshare -n bash -ec 'ip link set lo up; python3 lab/tests/check_live.py "$1"' bash "$GATEWAY_CAM"
+```
+
 
 ---
 

@@ -190,7 +190,11 @@ static const char* COCO80[] = {
     "hair drier","toothbrush"
 };
 
-static volatile sig_atomic_t g_running = 1;
+#include <atomic>
+#include <sys/stat.h>
+#include <poll.h>
+static_assert(std::atomic<bool>::is_always_lock_free);
+static std::atomic<bool> g_running{true}, g_failed{false};
 static std::vector<uint8_t> g_latest_jpeg;
 static pthread_mutex_t g_jpeg_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_jpeg_cond = PTHREAD_COND_INITIALIZER;
@@ -224,13 +228,15 @@ static void letterbox(const cv::Mat& src, cv::Mat& dst, int size, float& scale, 
     resized.copyTo(dst(cv::Rect(pad_x, pad_y, nw, nh)));
 }
 
-static void send_all(int fd, const char* data, size_t len) {
+static bool send_all(int fd, const char* data, size_t len) {
     size_t off = 0;
     while (off < len) {
         ssize_t n = send(fd, data + off, len - off, MSG_NOSIGNAL);
-        if (n <= 0) return;
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
         off += (size_t)n;
     }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -339,23 +345,37 @@ static void serve_snapshot(int fd) {
 }
 
 static void* http_server_thread(void*) {
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    int server_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     int opt = 1;
     setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port = htons(HTTP_PORT);
-    if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0) { perror("bind"); return nullptr; }
-    listen(server_fd, 5);
+    if (server_fd < 0 || bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0 || listen(server_fd, 5)) {
+        perror("preview listener");
+        if (server_fd >= 0) close(server_fd);
+        g_failed = true;
+        g_running = false;
+        return nullptr;
+    }
     printf("[+] 网页预览: http://<board-ip>:%d   ( / 页面 | /stream 流 | /snapshot 快照 )\n", HTTP_PORT);
 
     while (g_running) {
+        pollfd ready{server_fd, POLLIN, 0};
+        int rc = poll(&ready, 1, 250);
+        if (!rc || (rc < 0 && errno == EINTR)) continue;
+        if (rc < 0 || !(ready.revents & POLLIN)) { g_failed = true; g_running = false; break; }
         int c_fd = accept(server_fd, nullptr, nullptr);
-        if (c_fd < 0) break;
-
+        if (c_fd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) continue;
+            g_failed = true; g_running = false; break;
+        }
+        timeval tv{2, 0};
+        setsockopt(c_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(c_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         char req[1024] = {0};
-        recv(c_fd, req, sizeof(req) - 1, 0);
+        if (recv(c_fd, req, sizeof(req) - 1, 0) <= 0) { close(c_fd); continue; }
 
         char path[128] = "/";
         if (sscanf(req, "GET %127s", path) != 1) { close(c_fd); continue; }
@@ -383,7 +403,7 @@ static void* http_server_thread(void*) {
         while (g_running) {
             std::vector<uint8_t> jpeg_copy;
             pthread_mutex_lock(&g_jpeg_lock);
-            pthread_cond_wait(&g_jpeg_cond, &g_jpeg_lock);
+            if (g_running) pthread_cond_wait(&g_jpeg_cond, &g_jpeg_lock);
             if (!g_running) { pthread_mutex_unlock(&g_jpeg_lock); break; }
             jpeg_copy = g_latest_jpeg;
             pthread_mutex_unlock(&g_jpeg_lock);
@@ -392,9 +412,9 @@ static void* http_server_thread(void*) {
             char part_hdr[128];
             int hdr_len = snprintf(part_hdr, sizeof(part_hdr),
                 "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\n\r\n", jpeg_copy.size());
-            if (send(c_fd, part_hdr, hdr_len, MSG_NOSIGNAL) < 0) break;
-            if (send(c_fd, jpeg_copy.data(), jpeg_copy.size(), MSG_NOSIGNAL) < 0) break;
-            if (send(c_fd, "\r\n", 2, MSG_NOSIGNAL) < 0) break;
+            if (!send_all(c_fd, part_hdr, hdr_len) ||
+                !send_all(c_fd, reinterpret_cast<const char*>(jpeg_copy.data()), jpeg_copy.size()) ||
+                !send_all(c_fd, "\r\n", 2)) break;
         }
         close(c_fd);
     }
@@ -441,7 +461,8 @@ int main(int argc, char* argv[]) {
     if (bi < 0 || ci < 0) { std::cerr << "[-] 输出识别失败\n"; return 1; }
     printf("[+] 输出: raw_box idx=%d(nhwc=%d)  cls_sig idx=%d(nhwc=%d)\n", bi, bnhwc, ci, cnhwc);
 
-    bool is_video_file = (strncmp(dev_path, "/dev/video", 10) != 0);
+    struct stat source{};
+    const bool is_video_file = stat(dev_path, &source) || !S_ISCHR(source.st_mode);
     cv::VideoCapture cap;
     if (is_video_file) {
         cap.open(dev_path);
@@ -456,30 +477,42 @@ int main(int argc, char* argv[]) {
         cap.set(cv::CAP_PROP_FPS, 30);
         cv::Mat warm;
         // ★ 预热这 15 帧同样在解 MJPEG，同样会抛 —— 原来裸 `cap >> warm` 是"启动即崩"的入口
-        for (int i = 0; i < 15; ++i) {
-            if (!cam_read(cap, warm)) usleep(2000);   // AE 预热收敛
+        unsigned ready = 0;
+        for (int i = 0; i < 15 && g_running; ++i) {
+            if (cam_read(cap, warm)) ++ready;
+            else if (g_cam_consec_fail >= CAM_REOPEN_AFTER) break;
+        }
+        if (!g_running || !ready) {
+            if (!ready && g_running) fprintf(stderr, "preview camera warmup failed\n");
+            cap.release();
+            rknn_destroy(ctx);
+            return g_running ? 1 : 0;
         }
         printf("[+] 已打开摄像头: %s @ 1280x720 30FPS\n", dev_path);
     }
 
     pthread_t http_tid;
-    pthread_create(&http_tid, nullptr, http_server_thread, nullptr);
+    if (pthread_create(&http_tid, nullptr, http_server_thread, nullptr)) return 1;
 
     std::vector<rknn_output> outputs(io.n_output);
     cv::Mat bgr, lb, rgb;
     std::vector<Detection> dets;
     uint32_t frame_id = 0;
     auto t_start = std::chrono::steady_clock::now();
-
+    unsigned attempts = 0;
     while (g_running) {
         auto tA = std::chrono::steady_clock::now();
         if (!cam_read(cap, bgr)) {
             if (is_video_file) {
-                cap.set(cv::CAP_PROP_POS_FRAMES, 0);
+                if (g_cam_consec_fail > 1 || !cap.set(cv::CAP_PROP_POS_FRAMES, 0)) {
+                    g_failed = true;
+                    break;
+                }
                 continue;
             }
             // 连续坏帧 → 管道已死，重开（UVC 单进程独占，release 后再 open）
             if (g_cam_consec_fail >= CAM_REOPEN_AFTER) {
+                if (++attempts > 3) { g_failed = true; break; }
                 g_cam_reopens++;
                 std::cerr << "[!] 连续 " << g_cam_consec_fail << " 帧读不出，第 "
                           << g_cam_reopens << " 次重开 " << dev_path << "\n";
@@ -499,6 +532,7 @@ int main(int argc, char* argv[]) {
             }
             continue;
         }
+        attempts = 0;
         auto tB = std::chrono::steady_clock::now();
         frame_id++;
 
@@ -516,16 +550,20 @@ int main(int argc, char* argv[]) {
         in.fmt = RKNN_TENSOR_NHWC;
 
         auto t0 = std::chrono::steady_clock::now();
-        rknn_inputs_set(ctx, 1, &in);
-        rknn_run(ctx, nullptr);
         for (auto& o : outputs) { memset(&o, 0, sizeof(o)); o.want_float = 1; }
-        rknn_outputs_get(ctx, io.n_output, outputs.data(), nullptr);
+        if (rknn_inputs_set(ctx, 1, &in) < 0 || rknn_run(ctx, nullptr) < 0 ||
+            rknn_outputs_get(ctx, io.n_output, outputs.data(), nullptr) < 0 ||
+            !outputs[bi].buf || !outputs[ci].buf) {
+            fprintf(stderr, "preview RKNN inference failed\n");
+            g_failed = true;
+            break;
+        }
         auto t1 = std::chrono::steady_clock::now();
 
         dflfree::decode((const float*)outputs[bi].buf, (const float*)outputs[ci].buf,
                         bnhwc, cnhwc, 640, conf, 0.45f, dets);
         auto t2 = std::chrono::steady_clock::now();
-        rknn_outputs_release(ctx, io.n_output, outputs.data());
+        if (rknn_outputs_release(ctx, io.n_output, outputs.data()) < 0) { g_failed = true; break; }
 
         const double npu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         const double dec_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -628,7 +666,10 @@ int main(int argc, char* argv[]) {
 
     cap.release();
     rknn_destroy(ctx);
+    pthread_mutex_lock(&g_jpeg_lock);
+    g_running = false;
     pthread_cond_broadcast(&g_jpeg_cond);
+    pthread_mutex_unlock(&g_jpeg_lock);
     pthread_join(http_tid, nullptr);
-    return 0;
+    return g_failed ? 1 : 0;
 }

@@ -63,7 +63,6 @@
 
 // ---------------- 路径 -------------------------------------------------------
 static const char* LED_TRIGGER   = "/sys/class/leds/work/trigger";
-static const char* LED_BRIGHTNESS = "/sys/class/leds/work/brightness";
 static const char* PATROL_DIR    = "/root/patrol";
 static const char* EVENT_LOG     = "/root/patrol/patrol_events.log";
 static const char* LLM_LOG       = "/root/patrol/llm_pending.jsonl";
@@ -136,94 +135,14 @@ static std::string json_escape(const std::string& s) {
 }
 
 // ---------------- sysfs / LED ------------------------------------------------
-static bool write_sysfs_str(const char* path, const std::string& val) {
-    int fd = open(path, O_WRONLY);
-    if (fd < 0) return false;
-    ssize_t n = write(fd, val.c_str(), val.size());
-    close(fd);
-    return n == (ssize_t)val.size();
-}
-
-// ---------------- LED: heartbeat 触发器 + 用户态爆闪 alarm --------------------
-// 硬件事实(实测): 本板内核 5.10.110 出厂未编 CONFIG_LEDS_TRIGGER_TIMER,
-// /sys/class/leds/work/trigger 列表里只有 [heartbeat] 等 21 项、没有 timer,
-// 写 "timer" 返回 EINVAL —— 旧版写 trigger=timer 是假成功, 灯从没闪过。
-// 因此 alarm 改为用户态爆闪: fork 一个 setsid 子进程, 以 100ms 周期翻转
-// brightness; 切回 heartbeat / 退出前先杀该子进程。
-static const char* LED_ALARM_PID_FILE = "/tmp/edgevision_led_alarm.pid"; // 与 agent 侧共用, 天然互斥
-static const char* LED_ALARM_SH_CMD =
-    "while true; do"
-    " echo 255 > /sys/class/leds/work/brightness; sleep 0.1;"
-    " echo 0 > /sys/class/leds/work/brightness; sleep 0.1;"
-    " done";
-
-// 停掉 alarm 爆闪子进程(若在跑)。无论 pid 文件状态如何, 都把 LED 拉回已知态
-// (trigger=none + 灭), 防止爆闪残留。返回 true = 两个 sysfs 兜底写都成功。
-static bool led_alarm_stop() {
-    std::ifstream pf(LED_ALARM_PID_FILE);
-    if (pf.is_open()) {
-        pid_t pid = 0;
-        pf >> pid;
-        pf.close();
-        if (pid > 1 && kill(pid, SIGTERM) == 0) {
-            for (int i = 0; i < 20; ++i) { // 最多等 200ms 优雅退出
-                if (kill(pid, 0) != 0) break;
-                usleep(10000);
-            }
-            if (kill(pid, 0) == 0) kill(pid, SIGKILL); // 兜底强杀
-        }
-    }
-    unlink(LED_ALARM_PID_FILE);
-    bool ok_trigger    = write_sysfs_str(LED_TRIGGER, "none");
-    bool ok_brightness = write_sysfs_str(LED_BRIGHTNESS, "0");
-    return ok_trigger && ok_brightness;
-}
-
-// 启动用户态爆闪。返回 true = 子进程成功起来并确认存活。
-static bool led_alarm_start() {
-    led_alarm_stop(); // 幂等清场: 杀掉可能残留的爆闪(stop 会把 trigger 拉到 none)
-    // 前置硬检查: trigger 必须是 none(heartbeat 等 trigger 会覆盖 brightness 写入)
-    if (!write_sysfs_str(LED_TRIGGER, "none")) return false;
-
-    pid_t pid = fork();
-    if (pid < 0) return false;
-    if (pid == 0) {
-        // 子进程: 脱离会话 + exec。exec 重建地址空间, 不携带本进程任何映射。
-        setsid();
-        // 【必须】0/1/2 全部重定向 /dev/null: 永不退出的 while 循环若继承
-        // 父进程 stdout/stderr 管道写端, 调用方(timeout/ssh/管道)永远等不到
-        // EOF, 表现为命令卡死到超时(TROUBLESHOOTING 第 22 条同坑)。
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
-        execl("/bin/sh", "sh", "-c", LED_ALARM_SH_CMD, (char*)nullptr);
-        _exit(1); // 只有 exec 失败才会到这里
-    }
-    // 父进程: 记 pid(与 agent 侧共用同一 pid 文件, 谁都能停掉对方的爆闪)
-    std::ofstream pf(LED_ALARM_PID_FILE);
-    if (!pf.is_open()) { kill(pid, SIGKILL); return false; }
-    pf << pid;
-    pf.close();
-    usleep(50000); // 50ms 后确认子进程没有立即暴毙
-    if (kill(pid, 0) != 0) {
-        unlink(LED_ALARM_PID_FILE);
-        return false;
-    }
-    return true;
-}
-
+#include "led_control.hpp"
 static bool led_set_alarm() {
-    return led_alarm_start();
+    std::string error;
+    return work_led::apply("alarm", error);
 }
-
-// 恢复 heartbeat: 先杀爆闪(若在跑), 再写 trigger=heartbeat。
 static bool led_set_heartbeat() {
-    led_alarm_stop();
-    return write_sysfs_str(LED_TRIGGER, "heartbeat");
+    std::string error;
+    return work_led::apply("heartbeat", error);
 }
 
 // 读当前 LED 模式(trigger 里方括号括住的是生效模式), 仅默认模式使用
@@ -243,11 +162,7 @@ static std::string led_read_mode() {
 // ——那等于亲手把报警按掉。实测该函数误判一次就会造成「报警被静默取消」。
 static bool led_is_zombie_state() {
     if (led_read_mode() != "none") return false;
-    std::ifstream pf(LED_ALARM_PID_FILE);
-    pid_t pid = 0;
-    if (pf.is_open()) { pf >> pid; pf.close(); }
-    if (pid > 1 && kill(pid, 0) == 0) return false; // 爆闪在跑 -> 正常报警态, 不是残留
-    return true;
+    return !work_led::blinking_pid();
 }
 
 // ---------------- 传感器采样 --------------------------------------------------
@@ -572,7 +487,7 @@ int main(int argc, char** argv) {
     const char* mode_name = (mode == MODE_DRYRUN) ? "dry-run" : (mode == MODE_NOLED) ? "no-led" : "led";
 
     // ---- 单实例锁: 防止两个守护同时控灯/写同一份黑匣子(失败返回 3) ----
-    int lock_fd = open(PATROL_LOCK_FILE, O_CREAT | O_RDWR, 0666);
+    int lock_fd = open(PATROL_LOCK_FILE, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
     if (lock_fd < 0) {
         fprintf(stderr, "[%s] ERROR: 打开单实例锁 %s 失败: %s\n",
                 now_ts().c_str(), PATROL_LOCK_FILE, strerror(errno));

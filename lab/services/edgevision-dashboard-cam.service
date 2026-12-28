@@ -2,7 +2,8 @@
 Description=EdgeVision Dashboard CAM (8090, 摄像头实时 + 3D BBox + BEV radar)
 Documentation=file:///root/edgevision/deploy/cpp/src/edgevision_dashboard_main.cpp
 After=network.target
-
+StartLimitIntervalSec=120
+StartLimitBurst=3
 # ⚠️ 冲突关系（重要）：
 #   ① 与 edgevision-dashboard.service（mp4 模式）**同端口 8090** → 写 Conflicts=（必须）
 #   ② 与 edgevision-preview(8080)、edgevision(9000) **抢同一个摄像头** → **故意不写** Conflicts=
@@ -18,27 +19,17 @@ Type=simple
 WorkingDirectory=/root/edgevision
 EnvironmentFile=-/etc/default/edgevision-dashboard-cam
 
-# 走 EV_VIDEO 环境变量而不是命令行 --cam：
-#   程序里 `args.video = env_video ? env_video : 默认mp4`，
-#   环境变量会被后续命令行参数覆盖 —— 用环境变量能保证"换设备不改 unit"，
-#   与 edgevision-preview 的做法保持一致。
+# DASH_CAM 支持稳定的 /dev/v4l/by-path/ 链接。
 # DASH_PORT 单独留一个，方便排查时换端口。
 ExecStart=/root/edgevision/deploy/cpp/build_release/edgevision_dashboard \
           --port ${DASH_PORT} --video ${DASH_CAM}
 
-# 与 preview 同样的死锁风险：HTTP 线程阻塞在 accept()，
-# SIGTERM 可能卡住 → 用 SIGKILL 保证能停干净。
-# SuccessExitStatus 让 stop 后状态是 inactive 而不是 failed，
-# 否则 Restart=on-failure 会把正常停止当崩溃重拉。
-KillSignal=SIGKILL
+KillSignal=SIGTERM
 KillMode=control-group
 TimeoutStopSec=10
-SuccessExitStatus=SIGKILL
 
 Restart=on-failure
 RestartSec=5
-StartLimitIntervalSec=120
-StartLimitBurst=3
 
 StandardOutput=journal
 StandardError=journal

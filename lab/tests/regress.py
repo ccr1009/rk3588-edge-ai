@@ -62,8 +62,10 @@ CASES = [
     # 2026-11-12 的旧事实。现在改成现查三处真源（lsusb / systemctl / 9101）。
     # 这两条断言是**双向**的：必须答"接入了"，且绝对不能出现"还没接入"。
     ("舵机云台接入了吗",            ["接入了", "已接入"],              ["还没接入", "控制不了"]),
-    ("云台现在什么状态",            ["pan", "度"],                     ["还没接入"]),
+    # 此时上一轮只确认了接入，追踪服务可能尚未启动。启动后的角度另行核验。
+    ("云台现在什么状态",            ["尚未启动", "pan"],                ["还没接入"]),
     ("用云台追人",                  ["track", "追踪", "追"],           ["还没接入", "不支持"]),
+    ("云台现在什么状态",            ["pan"],                           ["尚未启动", "还没接入"]),
     # 2026-12-09 加：问句 ≠ 祈使句。"云台现在在追什么"里有"追"字，曾被执行成
     # "把云台转向谁"（反问）。禁止词"要把云台转向谁"锁死这个语义错位。
     ("云台现在在追什么",            ["追的是", "追"],                  ["要把云台转向谁", "还没接入"]),
@@ -120,8 +122,22 @@ def clean(seg):
 
 
 def main():
-    keep_gateway_alive = "--keep" in sys.argv
+    restore_voice = "--keep" not in sys.argv and sh("systemctl is-active voice-gateway").strip() == "active"
+    if sh("systemctl is-active regress").strip() in ("active", "activating"):
+        sys.exit("已有 regress 测试在运行")
+    try:
+        return run_tests()
+    finally:
+        sh("systemctl stop regress")
+        sh("echo heartbeat > /sys/class/leds/work/trigger")
+        if restore_voice:
+            print("④ 恢复语音网关 ...")
+            sh("systemctl start voice-gateway")
 
+
+def run_tests():
+    if os.path.exists(LOG):
+        os.unlink(LOG)
     print("① 停语音网关，腾出 NPU ...")
     sh("systemctl stop voice-gateway")
     time.sleep(6)
@@ -143,6 +159,8 @@ def main():
         if state not in ("active", "activating"):
             break
         time.sleep(2)
+    else:
+        sys.exit("控制台运行超时")
 
     print("③ 解析结果 ...")
     raw = open(LOG, errors="replace").read()
@@ -165,18 +183,11 @@ def main():
         lines.append("  %s  %-26s %s" % ("✓" if ok else "✗", q, ans))
     text = "\n".join(lines) + "\n"
     print(text)
-    open(OUT, "w", encoding="utf-8").write(text)
-
-    # 报警是用户态爆闪进程，测试完把灯还原成心跳（否则板子会一直闪警报）
-    sh("echo heartbeat > /sys/class/leds/work/trigger")
-
-    if not keep_gateway_alive:
-        print("④ 恢复语音网关 ...")
-        sh("systemctl start voice-gateway")
-        print("   gateway=%s（约 70s 后就绪）" % sh("systemctl is-active voice-gateway").strip())
-
-    print("\n失败用例明细见 %s；原始日志 %s" % (OUT, LOG))
+    with open(OUT, "w", encoding="utf-8") as report:
+        report.write(text)
+    print("结果：%s   原始日志：%s" % (OUT, LOG))
+    return int(passed != total)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

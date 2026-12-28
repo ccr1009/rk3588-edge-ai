@@ -5,7 +5,7 @@
 #  用法：
 #    bash /root/voice_start.sh                 停止 gateway，独占 NPU 启动（Agent 响应快）
 #    bash /root/voice_start.sh --keep-gateway  保留 gateway 启动（NPU 争用，响应慢）
-#    bash /root/voice_start.sh --stop          停止语音网关，恢复 gateway
+#    bash /root/voice_start.sh --stop          只停止手动实例，按需恢复先前的 gateway
 #    bash /root/voice_start.sh --status        查看运行状态
 #
 #  为什么默认要停 gateway：
@@ -21,37 +21,52 @@ TTS_DAEMON=/root/tts_daemon
 TTS_LOG=/tmp/tts_daemon.log
 TTS_SOCK=/tmp/tts_daemon.sock
 
-# pkill -f 会匹配到调用者自身的命令行，这里用变量拼接规避自匹配。
-# 注意：**不要加 $ 锚定**。ASR 子进程的命令行是
-#   ".../sherpa-onnx-vad-alsa-offline-asr --silero-vad-model=... hw:0,0"
-# 末尾是 hw:0,0 而不是程序名，加 $ 永远匹配不上 —— 会漏杀，
-# 孤儿进程继续霸占麦克风，新实例全部 exit 255（实测踩过）。
-PW="voice_gatewa"
-AW="rkllm_embodied_agen"
-RW="vad-alsa-offline-as"
+# 只记录本脚本启动的实例。按命令行子串清理会连带杀掉独立控制台和 systemd 的 TTS。
+STATE=/run/edgevision-voice-manual
+mkdir -p "$STATE" || exit 1
+exec 9>"$STATE/lock"
+flock -n 9 || { echo "另一次启停尚未结束"; exit 1; }
 
-# 兜底：谁占着麦克风就杀谁（比按名字匹配更可靠）
-free_mic() {
-    local p
-    p=$(fuser /dev/snd/pcmC0D0c 2>/dev/null | tr -d ' ')
-    if [ -n "${p:-}" ]; then
-        echo "    释放麦克风（占用者 pid=$p）"
-        kill -9 "$p" 2>/dev/null
-        sleep 2
+# 与 systemd 保持一致。只清理本项目子进程，不按声卡编号强杀占用者。
+export VGW_MIC_DEV="${VGW_MIC_DEV:-/dev/snd/by-path/platform-fc880000.usb-usb-0:1.2:1.2}"
+export VGW_SPK_DEV="${VGW_SPK_DEV:-/dev/snd/by-path/platform-es8388-sound}"
+card_number() {
+    case "$1" in
+        hw:*) local n="${1#hw:}"; echo "${n%%,*}" ;;
+        *) local p; p=$(readlink -e "$1") || return 1; echo "${p##*controlC}" ;;
+    esac
+}
+mic_card=$(card_number "$VGW_MIC_DEV")
+spk_card=$(card_number "$VGW_SPK_DEV")
+
+stop_owned() {
+    local file="$STATE/$1.pid" exe="$2" pid
+    [ -f "$file" ] || return 0
+    read -r pid < "$file" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    if [ "$(readlink "/proc/$pid/exe")" = "$exe" ]; then
+        kill -TERM "$pid" || return 1
+        for _ in $(seq 1 30); do
+            [ "$(readlink "/proc/$pid/exe")" = "$exe" ] || break
+            sleep 1
+        done
+        if [ "$(readlink "/proc/$pid/exe")" = "$exe" ]; then
+            echo "进程 $pid 未退出，停止后续操作"
+            return 1
+        fi
     fi
+    rm -f "$file"
 }
 
 stop_children() {
-    local p
-    for p in $(pgrep -f "$PW" 2>/dev/null); do kill "$p" 2>/dev/null; done
-    sleep 3
-    for p in $(pgrep -f "$PW" 2>/dev/null); do kill -9 "$p" 2>/dev/null; done
-    for p in $(pgrep -f "$AW" 2>/dev/null); do kill -9 "$p" 2>/dev/null; done
-    for p in $(pgrep -f "$RW" 2>/dev/null); do kill -9 "$p" 2>/dev/null; done
-    for p in $(pgrep -f "tts_daemo" 2>/dev/null); do kill -9 "$p" 2>/dev/null; done
-    rm -f "$TTS_SOCK"
-    free_mic
-    sleep 2
+    stop_owned voice "$VGW" && stop_owned tts "$TTS_DAEMON"
+}
+
+restore_gateway() {
+    if [ -f "$STATE/restore" ]; then
+        systemctl start edgevision.service || return 1
+        rm -f "$STATE/restore"
+    fi
 }
 
 # 启动常驻 TTS 服务：省掉每次合成前 3.75 秒的 ONNX session 构建
@@ -60,8 +75,12 @@ start_tts_daemon() {
         echo "    (未找到 $TTS_DAEMON，语音播报将走 fork/exec 降级路径)"
         return
     fi
-    rm -f "$TTS_SOCK"
-    setsid nohup "$TTS_DAEMON" > "$TTS_LOG" 2>&1 < /dev/null &
+    if [ -S "$TTS_SOCK" ] || pgrep -x tts_daemon >/dev/null; then
+        echo "    保留已有 TTS 实例"
+        return
+    fi
+    nohup "$TTS_DAEMON" > "$TTS_LOG" 2>&1 < /dev/null 9>&- &
+    echo $! > "$STATE/tts.pid"
     local i
     for i in $(seq 1 20); do
         [ -S "$TTS_SOCK" ] && break
@@ -76,12 +95,12 @@ start_tts_daemon() {
 }
 
 status() {
-    echo "voice_gateway : $(pgrep -cf "$PW" 2>/dev/null || echo 0) 个进程"
-    echo "Agent 子进程  : $(pgrep -cf "$AW" 2>/dev/null || echo 0) 个"
-    echo "ASR   子进程  : $(pgrep -cf "$RW" 2>/dev/null || echo 0) 个"
+    echo "voice_gateway : $(pgrep -cx voice_gateway) 个进程"
+    echo "Agent 进程    : $(pgrep -cf '^/root/rkllm_deploy/rkllm_embodied_agent') 个"
+    echo "ASR 进程      : $(pgrep -cf '^.*/sherpa-onnx-vad-alsa-offline-asr ') 个"
     echo "edgevision    : $(systemctl is-active edgevision.service)"
     local m
-    m=$(fuser /dev/snd/pcmC0D0c 2>/dev/null | tr -d ' ')
+    m=$(fuser "/dev/snd/pcmC${mic_card}D0c" 2>/dev/null)
     echo "麦克风占用    : ${m:-空闲}"
     if [ -f "$LOG" ]; then
         echo "--- 日志最后 5 行 ---"
@@ -91,10 +110,9 @@ status() {
 
 case "${1:-}" in
     --stop)
-        stop_children
-        systemctl start edgevision.service 2>/dev/null
-        sleep 2
-        echo "已停止语音网关；edgevision = $(systemctl is-active edgevision.service)"
+        stop_children || exit 1
+        restore_gateway || exit 1
+        status
         exit 0
         ;;
     --status)
@@ -103,6 +121,10 @@ case "${1:-}" in
         ;;
 esac
 
+if systemctl is-active --quiet voice-gateway; then
+    echo "语音网关已由 systemd 托管。"; exit 1
+fi
+[[ "$mic_card" =~ ^[0-9]+$ && "$spk_card" =~ ^[0-9]+$ ]] || { echo "请检查声卡路径"; exit 1; }
 if [ ! -x "$VGW" ]; then
     echo "找不到可执行文件 $VGW"
     exit 1
@@ -111,40 +133,53 @@ fi
 KEEP=0
 [ "${1:-}" = "--keep-gateway" ] && KEEP=1
 
-if [ "$KEEP" -eq 0 ]; then
-    systemctl stop edgevision.service 2>/dev/null
-    echo "[1/3] 已停 edgevision.service（让 Agent 独占 NPU，响应更快）"
+stop_children || exit 1
+if pgrep -x voice_gateway >/dev/null || fuser "/dev/snd/pcmC${mic_card}D0c" >/dev/null 2>&1; then
+    echo "语音进程或麦克风已被其他实例占用"
+    exit 1
+fi
+if [ "$KEEP" -eq 0 ] && systemctl is-active --quiet edgevision; then
+    systemctl stop edgevision.service || exit 1
+    touch "$STATE/restore"
+    echo "[1/3] 已停 edgevision.service"
 else
-    echo "[1/3] 保留 edgevision.service（NPU 会争用，Agent 响应会慢）"
+    echo "[1/3] 保持 edgevision.service 原有状态"
 fi
 
-stop_children
-echo "[2/3] 已清理残留进程"
 
 # ES8388 的耳机输出开关会在音频设备重开时被驱动重置成 off ——
 # 不打开的话 aplay 照常返回成功、日志显示播放完成，但耳机一点声音都没有。
 # 这个坑排查了很久（见 TROUBLESHOOTING 第 37 条），放这里一劳永逸。
-amixer -c 2 cset numid=16 on >/dev/null 2>&1
+amixer -c "$spk_card" cset numid=16 on >/dev/null 2>&1
 # 板载扬声器通路同样默认 off，而且它比 numid=16 更隐蔽：
 # 只开 numid=16 时声音全走耳机口，板载喇叭一点不出声，
 # aplay 依旧返回 0（TROUBLESHOOTING 第 49 条）。
-amixer -c 2 sset Speaker on >/dev/null 2>&1
+amixer -c "$spk_card" sset Speaker on >/dev/null 2>&1
 # 音量：PCM 上限是 192（0 dB），写 200 会被钳到满档，实测非常吵。
 # 160 ≈ −13.5 dB，配 Output 28 在室内是正常说话的音量。
 # 嫌小/嫌大直接改这两行，或用 amixer 现场调（见 README）。
-amixer -c 2 sset PCM 160 >/dev/null 2>&1
-amixer -c 2 sset "Output 1" 28 >/dev/null 2>&1
-amixer -c 2 sset "Output 2" 28 >/dev/null 2>&1
+amixer -c "$spk_card" sset PCM 160 >/dev/null 2>&1
+amixer -c "$spk_card" sset "Output 1" 28 >/dev/null 2>&1
+amixer -c "$spk_card" sset "Output 2" 28 >/dev/null 2>&1
 
 echo "[2.5] 启动 TTS 常驻服务（加载模型约 4 秒）..."
 start_tts_daemon
 
 rm -f "$LOG" "$ASR_LOG"
-nohup "$VGW" > "$LOG" 2>&1 < /dev/null &
-
-echo "[3/3] 启动中，等 42 秒（Agent 有约 30s 的模型预热，别在这期间说话）..."
-sleep 42
-cat "$LOG"
+nohup "$VGW" > "$LOG" 2>&1 < /dev/null 9>&- &
+pid=$!
+echo "$pid" > "$STATE/voice.pid"
+echo "[3/3] 等待麦克风就绪..."
+for _ in $(seq 1 250); do
+    kill -0 "$pid" 2>/dev/null || break
+    grep -q '麦克风已就绪' "$LOG" && break
+    sleep 1
+done
+if ! kill -0 "$pid" 2>/dev/null || ! grep -q '麦克风已就绪' "$LOG"; then
+    tail -10 "$LOG"
+    stop_children && restore_gateway
+    exit 1
+fi
 
 echo
 echo "──────────────────────────────────────────────"

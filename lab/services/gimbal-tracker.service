@@ -39,17 +39,10 @@ ExecStart=/root/lab/w4_edgevision_gimbal_preview $GIMBAL_CAM \
 # 进程起来了，不代表端口已经 listen —— 这个 race 2026-11-17 踩过一次。
 ExecStartPre=/bin/bash -c 'for i in $(seq 1 20); do ss -ltn | grep -q 127.0.0.1:9100 && exit 0; sleep 0.5; done; echo "Bridge 9100 not ready" >&2; exit 1'
 
-# ★ 这个程序 SIGTERM 停不掉：HTTP 线程阻塞在无超时的 accept() 里，
-#   pthread_join 永久阻塞，进程变僵尸且 8080 一直被占（HEAD_TRACKING.md 第六节）。
-#   已知未修（超出本次范围），所以 unit 层用 SIGKILL 兜住。
-#   代价是拿不到它的优雅清理 —— 但它没有需要落盘的状态。
-KillSignal=SIGKILL
-KillMode=mixed
-TimeoutStopSec=5
-# 配 SuccessExitStatus：被 SIGKILL 杀掉的退出状态默认判 failed，
-# 而 control_service 的判据是 `is-active != active` 算停成功 —— 但用户
-# 看到 `systemctl status` 显示 failed 会以为出了问题。
-SuccessExitStatus=SIGKILL
+# HTTP 和控制面有超时，SIGTERM 后主线程唤醒等待者并回收摄像头和 NPU。
+KillSignal=SIGTERM
+KillMode=control-group
+TimeoutStopSec=10
 
 # 相机坏了会一直失败重启 → 限制次数，避免把 journal 刷爆。
 # ★ StartLimit* 必须放 [Unit]，放 [Service] 会被 systemd 忽略并刷

@@ -1,5 +1,6 @@
 #!/bin/bash
 cd /root/lab || exit 1
+test -r /root/edgevision/deploy/cpp/include/detection_broadcast.hpp || { echo "请先同步 deploy/cpp/include/detection_broadcast.hpp"; exit 1; }
 g++ -O2 -std=c++17 w4_edgevision_gimbal_preview.cpp \
     /root/edgevision/deploy/cpp/src/postprocess_dfl_free.cpp \
     -o w4_edgevision_gimbal_preview \

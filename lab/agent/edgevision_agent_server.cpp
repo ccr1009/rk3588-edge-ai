@@ -84,12 +84,7 @@ static std::string read_file_string(const std::string& path) {
     return s;
 }
 
-static bool write_file_string(const std::string& path, const std::string& val) {
-    std::ofstream file(path);
-    if (!file.is_open()) return false;
-    file << val;
-    return true;
-}
+#include "led_control.hpp"
 
 // 采集系统健康数据并组装为标准 JSON
 std::string get_system_health_json() {
@@ -146,30 +141,7 @@ std::string get_system_health_json() {
 // 4. 硬件能力实现：控制板载物理 LED
 // -------------------------------------------------------------
 bool set_led_hardware_mode(const std::string& mode, std::string& err_msg) {
-    const std::string trigger_path = "/sys/class/leds/work/trigger";
-    const std::string bright_path  = "/sys/class/leds/work/brightness";
-    const std::string delay_on     = "/sys/class/leds/work/delay_on";
-    const std::string delay_off    = "/sys/class/leds/work/delay_off";
-
-    if (mode == "heartbeat") {
-        return write_file_string(trigger_path, "heartbeat");
-    } else if (mode == "alarm") {
-        // 报警模式：100ms 快速爆闪
-        write_file_string(trigger_path, "timer");
-        usleep(20000);
-        write_file_string(delay_on, "100");
-        write_file_string(delay_off, "100");
-        return true;
-    } else if (mode == "on") {
-        write_file_string(trigger_path, "none");
-        return write_file_string(bright_path, "1");
-    } else if (mode == "off") {
-        write_file_string(trigger_path, "none");
-        return write_file_string(bright_path, "0");
-    } else {
-        err_msg = "Unknown mode. Supported: heartbeat, alarm, on, off";
-        return false;
-    }
+    return work_led::apply(mode, err_msg);
 }
 
 // -------------------------------------------------------------
@@ -270,7 +242,7 @@ void* http_worker_thread(void* arg) {
     } 
     else if (path.rfind("/api/led", 0) == 0) {
         // 工具 2：控制板载物理 LED (支持 GET /api/led?mode=xxx 或 POST)
-        std::string mode = "heartbeat";
+        std::string mode;
         size_t q_pos = path.find("mode=");
         if (q_pos != std::string::npos) {
             mode = path.substr(q_pos + 5);
@@ -324,7 +296,7 @@ int main() {
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
 
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    int server_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int opt = 1;
     setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
@@ -355,7 +327,7 @@ int main() {
 
         sockaddr_in client_addr{};
         socklen_t len = sizeof(client_addr);
-        int c_fd = accept(server_fd, (sockaddr*)&client_addr, &len);
+        int c_fd = accept4(server_fd, (sockaddr*)&client_addr, &len, SOCK_CLOEXEC);
         if (c_fd < 0) continue;
 
         pthread_t tid;

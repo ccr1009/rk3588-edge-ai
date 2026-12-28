@@ -31,7 +31,8 @@ echo "[*] 开始编译 EdgeVision 全链路网关服务..."
 #   验证方法（编完必查，两条都要过）：
 #      strings 二进制 | grep -c "x86 Stub Mode"   → 必须 0
 #      nm -C  二进制 | grep -c  cam_read          → 必须 ≥1（断帧加固在）
-g++ -O2 -DENABLE_RKNN /root/lab/w4_edgevision_gateway.cpp \
+test -r /root/edgevision/deploy/cpp/include/detection_broadcast.hpp || { echo "请先同步 deploy/cpp/include/detection_broadcast.hpp"; exit 1; }
+g++ -std=c++17 -O2 -DENABLE_RKNN /root/lab/w4_edgevision_gateway.cpp \
     /root/edgevision/deploy/cpp/src/rknn_engine_dfl_free.cpp \
     /root/edgevision/deploy/cpp/src/postprocess_dfl_free.cpp \
     -o /root/lab/w4_edgevision_gateway \

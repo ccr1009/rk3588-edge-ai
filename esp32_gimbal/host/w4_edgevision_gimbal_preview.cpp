@@ -120,7 +120,10 @@ struct FrameResult {
 
 // 全局运行标志。提前声明：9000 推流线程、HTTP 线程、主循环都要用它，
 // 如果放在后面的"原有工具函数"区块里，前面的线程函数就引用不到。
-static volatile sig_atomic_t g_running = 1;
+#include <atomic>
+#include <poll.h>
+static_assert(std::atomic<bool>::is_always_lock_free, "signal handler requires lock-free bool");
+static std::atomic<bool> g_running{true};
 
 #include "postprocess_dfl_free.h"
 #include "bev_projector.hpp"
@@ -400,70 +403,8 @@ private:
     int pending_ = 0;      // P3: 连续多少次没收到回包（超 10 才记 error）
 };
 
-// ---------------------------------------------------------------- 9000 推流 --
-//
-// 与 gateway 的区别（重要）：gateway 用的是「队列 + 单一消费者」模型，
-// 一个客户端连上就把队列吃空了，第二个客户端会饿死。
-// 这里改成「最新帧广播」：主循环只维护 g_latest_det 一份，
-// 每个客户端连接自己记 last_seq，有新帧就发。多客户端互不干扰。
-static FrameResult g_latest_det;
-static bool g_has_det = false;
-static uint32_t g_det_seq = 0;
-static pthread_mutex_t g_det_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_det_cond = PTHREAD_COND_INITIALIZER;
-
-static void* detect_streamer_thread(void*) {
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd < 0) { perror("socket 9000"); return nullptr; }
-    int opt = 1;
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(DETECT_PORT);
-    addr.sin_addr.s_addr = INADDR_ANY;
-    if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
-        perror("bind 9000 被占用？");
-        close(server_fd);
-        return nullptr;
-    }
-    listen(server_fd, 5);
-    printf("[+] 检测流(9000)已监听 —— 与 gateway 协议一致，248B 定长帧\n");
-
-    while (g_running) {
-        timeval tv{1, 0};
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(server_fd, &fds);
-        if (select(server_fd + 1, &fds, nullptr, nullptr, &tv) <= 0) continue;
-
-        sockaddr_in cli{};
-        socklen_t clen = sizeof(cli);
-        int c_fd = accept(server_fd, (sockaddr*)&cli, &clen);
-        if (c_fd < 0) continue;
-
-        // 每个客户端独立发送：记自己的 last_seq，只发新帧
-        uint32_t last_seq = 0;
-        while (g_running) {
-            FrameResult res;
-            pthread_mutex_lock(&g_det_lock);
-            while (g_running && g_det_seq == last_seq)
-                pthread_cond_wait(&g_det_cond, &g_det_lock);
-            if (!g_running) { pthread_mutex_unlock(&g_det_lock); break; }
-            last_seq = g_det_seq;
-            res = g_latest_det;
-            pthread_mutex_unlock(&g_det_lock);
-
-            // MSG_NOSIGNAL：客户端断开时不触发 SIGPIPE 杀进程
-            if (send(c_fd, &res, sizeof(res), MSG_NOSIGNAL) != (ssize_t)sizeof(res)) break;
-        }
-        close(c_fd);
-        printf("[9000] 一个客户端断开\n");
-    }
-    close(server_fd);
-    return nullptr;
-}
-
+#include "detection_broadcast.hpp"
+static edgevision::DetectionBroadcast g_detection;
 // 把本帧检测结果发布给 9000 客户端（主循环调用）
 static void publish_detections(uint32_t frame_id, const std::vector<Detection>& dets,
                                int img_w, int img_h) {
@@ -484,12 +425,7 @@ static void publish_detections(uint32_t frame_id, const std::vector<Detection>& 
         res.boxes[i].w = x2 - x1;
         res.boxes[i].h = y2 - y1;
     }
-    pthread_mutex_lock(&g_det_lock);
-    g_latest_det = res;
-    g_has_det = true;
-    g_det_seq++;
-    pthread_cond_broadcast(&g_det_cond);
-    pthread_mutex_unlock(&g_det_lock);
+    if (!g_detection.publish(res)) std::_Exit(EXIT_FAILURE);
 }
 
 // ------------------------------------------------------- 控制律（纯函数） --
@@ -1209,13 +1145,15 @@ static void letterbox_into(const cv::Mat& src, cv::Mat& dst, cv::Mat& resized_bu
     resized_buf.copyTo(dst(cv::Rect(pad_x, pad_y, nw, nh)));
 }
 
-static void send_all(int fd, const char* data, size_t len) {
+static bool send_all(int fd, const char* data, size_t len) {
     size_t off = 0;
     while (off < len) {
         ssize_t n = send(fd, data + off, len - off, MSG_NOSIGNAL);
-        if (n <= 0) return;
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
         off += (size_t)n;
     }
+    return true;
 }
 
 // ---- 网页（比原版多了云台状态面板）----
@@ -1520,23 +1458,35 @@ static void serve_status(int fd) {
 }
 
 static void* http_server_thread(void*) {
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    int server_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     int opt = 1;
     setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port = htons(HTTP_PORT);
-    if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0) { perror("bind"); return nullptr; }
-    listen(server_fd, 8);
+    if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0 || listen(server_fd, 8)) {
+        perror("gimbal HTTP listener");
+        std::_Exit(EXIT_FAILURE);
+    }
     printf("[+] 网页预览: http://<board-ip>:%d   ( / 页面 | /stream 流 | /snapshot | /status )\n", HTTP_PORT);
 
     while (g_running) {
+        pollfd p{server_fd, POLLIN, 0};
+        const int ready = poll(&p, 1, 200);
+        if (!ready || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0) { perror("gimbal poll"); std::_Exit(EXIT_FAILURE); }
         int c_fd = accept(server_fd, nullptr, nullptr);
-        if (c_fd < 0) break;
-
+        if (c_fd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) continue;
+            perror("gimbal accept");
+            std::_Exit(EXIT_FAILURE);
+        }
+        timeval tv{1, 0};
+        setsockopt(c_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(c_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         char req[1024] = {0};
-        recv(c_fd, req, sizeof(req) - 1, 0);
+        if (recv(c_fd, req, sizeof(req) - 1, 0) <= 0) { close(c_fd); continue; }
 
         char path[128] = "/";
         if (sscanf(req, "GET %127s", path) != 1) { close(c_fd); continue; }
@@ -1557,7 +1507,7 @@ static void* http_server_thread(void*) {
         while (g_running) {
             std::vector<uint8_t> jpeg_copy;
             pthread_mutex_lock(&g_jpeg_lock);
-            pthread_cond_wait(&g_jpeg_cond, &g_jpeg_lock);
+            if (g_running) pthread_cond_wait(&g_jpeg_cond, &g_jpeg_lock);
             if (!g_running) { pthread_mutex_unlock(&g_jpeg_lock); break; }
             jpeg_copy = g_latest_jpeg;
             pthread_mutex_unlock(&g_jpeg_lock);
@@ -1566,9 +1516,9 @@ static void* http_server_thread(void*) {
             char part_hdr[128];
             int hdr_len = snprintf(part_hdr, sizeof(part_hdr),
                 "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\n\r\n", jpeg_copy.size());
-            if (send(c_fd, part_hdr, hdr_len, MSG_NOSIGNAL) < 0) break;
-            if (send(c_fd, jpeg_copy.data(), jpeg_copy.size(), MSG_NOSIGNAL) < 0) break;
-            if (send(c_fd, "\r\n", 2, MSG_NOSIGNAL) < 0) break;
+            if (!send_all(c_fd, part_hdr, hdr_len) ||
+                !send_all(c_fd, reinterpret_cast<const char*>(jpeg_copy.data()), jpeg_copy.size()) ||
+                !send_all(c_fd, "\r\n", 2)) break;
         }
         close(c_fd);
     }
@@ -1706,8 +1656,8 @@ static void ctl_handle_line(int fd, const std::string& raw) {
 }
 
 static void* ctl_server_thread(void*) {
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd < 0) { perror("socket 9101"); return nullptr; }
+    int server_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (server_fd < 0) { perror("socket 9101"); std::_Exit(EXIT_FAILURE); }
     int opt = 1;
     setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
@@ -1715,12 +1665,10 @@ static void* ctl_server_thread(void*) {
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);   // ★ 只监听本机：控制面不给外网
     addr.sin_port = htons((uint16_t)g_ctl_port);
-    if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
-        perror("bind 9101");
-        close(server_fd);
-        return nullptr;
+    if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0 || listen(server_fd, 8)) {
+        perror("gimbal control listener");
+        std::_Exit(EXIT_FAILURE);
     }
-    listen(server_fd, 8);
     printf("[+] 控制面: tcp://127.0.0.1:%d   "
            "(GET STATUS | SET CLASS <name> | SET MODE <track|hold|home|manual> | "
            "SET ANGLES <p> <t> | HOME | PING)\n", g_ctl_port);
@@ -1746,7 +1694,8 @@ static void* ctl_server_thread(void*) {
         struct timeval rtv;
         rtv.tv_sec = 1;
         rtv.tv_usec = 0;
-        setsockopt(c_fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rtv, sizeof(rtv));
+        setsockopt(c_fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+        setsockopt(c_fd, SOL_SOCKET, SO_SNDTIMEO, &rtv, sizeof(rtv));
 
         char buf[512];
         const ssize_t n = recv(c_fd, buf, sizeof(buf) - 1, 0);
@@ -1801,7 +1750,7 @@ static void* ctl_server_thread(void*) {
 //    并出现在 [profile] 行、/status JSON 和网页面板上。
 // ============================================================================
 static uint64_t g_cam_dropped     = 0;   // 累计断帧（解不出来的帧）
-static uint64_t g_cam_reopens     = 0;   // 累计重开设备次数
+static std::atomic<uint64_t> g_cam_reopens{0};
 static uint64_t g_cam_badjpeg     = 0;   // 累计编码失败帧（推送沿用上一张）
 static int      g_cam_consec_fail = 0;   // 连续坏帧数（成功一帧就清零）
 
@@ -1879,7 +1828,6 @@ static const int CAM_REOPEN_AFTER = 8;
 //
 // ---------------------------------------------------------------------------
 
-#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -1920,7 +1868,7 @@ public:
     //
     // ★ 这里刻意**不**把 running 传成模板参数去做 while 判断，而是在
     //   wait 里同时等 has_ || closed_，退出靠 close() 唤醒 + pred 复查。
-    //   原因：g_running 是 volatile sig_atomic_t，它**不会**触发条件变量的
+    //   原因：g_running 是 std::atomic<bool>，它**不会**触发条件变量的
     //   任何通知；只靠 `while (!has_ && running)` 等待时，若信号恰好发生在
     //   判完 pred、进入 wait 之前，那个 wait 就永远醒不过来了
     //   （经典的 lost-wakeup）。所以主线程退出时必须显式 close() 两个队列。
@@ -2025,7 +1973,7 @@ public:
     // ★ 这里用 `cv_.wait(lk, pred)` 而不是 `while(!pred) cv_.wait(lk)`：
     //   两者语义等价，但 wait(pred) 已经把"判谓词 + 睡"做成原子操作，
     //   天然免疫 lost-wakeup。退出仍然靠 main 显式 close() 来通知，
-    //   因为 g_running 是 volatile sig_atomic_t，它无法唤醒条件变量。
+    //   因为 g_running 是 std::atomic<bool>，它无法唤醒条件变量。
     MatSlot* acquire() {
         std::unique_lock<std::mutex> lk(m_);
         cv_.wait(lk, [&] { return !slots_.empty() || closed_; });
@@ -2481,9 +2429,9 @@ static bool cam_read_keep(cv::VideoCapture& cap, cv::Mat& dst) {
 //   ├ gimbal            │ B 写（set_target）/HTTP 读    │ GimbalSerial 内部 pthread mutex
 //   ├ g_latest_jpeg     │ C 写 / HTTP 读               │ g_jpeg_lock（原有）
 //   ├ g_status          │ C 写 / HTTP 读               │ g_status.lock（原有）
-//   ├ g_latest_det(9000)│ B 写 / 9000 线程读           │ g_det_lock（原有）
+//   ├ 9000 检测流      │ C 非阻塞广播
 //   ├ g_st_* / g_q*_drop│ 各阶段写 / C 读              │ StatAcc 内锁 / std::atomic
-//   └ g_running         │ SIG 处理函数写 / 全线程读     │ volatile sig_atomic_t
+//   └ g_running         │ SIG 处理函数写 / 全线程读     │ std::atomic<bool>
 //   ⇒ 除以上，**没有**未受保护的跨线程可变变量。
 struct PipelineCtx {
     // ── main 填好之后只读 ──────────────────────────────────────────────
@@ -2532,7 +2480,7 @@ struct PipelineCtx {
 static void* thread_a_capture(void* arg) {
     PipelineCtx* px = static_cast<PipelineCtx*>(arg);
     int64_t t_prev_cap = 0;
-
+    unsigned attempts = 0;
     while (g_running) {
         // ---- 1. 从池里拿一块空闲 Slot ----
         // ★ 这里可能阻塞（3 块都在外面时）。这是**有意的背压**：
@@ -2551,6 +2499,10 @@ static void* thread_a_capture(void* arg) {
                 continue;
             }
             if (g_cam_consec_fail >= CAM_REOPEN_AFTER) {
+                if (++attempts > 3) {
+                    fprintf(stderr, "gimbal camera failed to recover after 3 attempts\n");
+                    std::_Exit(EXIT_FAILURE);
+                }
                 g_cam_reopens++;
                 std::cerr << "[!] 连续 " << g_cam_consec_fail << " 帧读不出来，第 "
                           << g_cam_reopens << " 次重开 " << px->dev_path << "\n";
@@ -2561,6 +2513,7 @@ static void* thread_a_capture(void* arg) {
             usleep(5000);
             continue;
         }
+        attempts = 0;
         auto tA1 = std::chrono::steady_clock::now();
         const int64_t t_cap = now_us();
 
@@ -2679,10 +2632,14 @@ static void* thread_b_infer(void* arg) {
         in.fmt  = RKNN_TENSOR_NHWC;
 
         auto t0 = std::chrono::steady_clock::now();
-        rknn_inputs_set(px->ctx, 1, &in);
-        rknn_run(px->ctx, nullptr);
         for (auto& o : *px->outputs) { memset(&o, 0, sizeof(o)); o.want_float = 1; }
-        rknn_outputs_get(px->ctx, (uint32_t)px->outputs->size(), px->outputs->data(), nullptr);
+        if (rknn_inputs_set(px->ctx, 1, &in) < 0 || rknn_run(px->ctx, nullptr) < 0 ||
+            rknn_outputs_get(px->ctx, (uint32_t)px->outputs->size(), px->outputs->data(), nullptr) < 0 ||
+            !(*px->outputs)[px->bi].buf || !(*px->outputs)[px->ci].buf) {
+            // 外设控制绝不能沿用上帧输出。旧 HTTP 线程可能阻塞在 accept，直接交给 systemd。
+            fprintf(stderr, "gimbal RKNN inference failed\n");
+            std::_Exit(EXIT_FAILURE);
+        }
         auto t1 = std::chrono::steady_clock::now();
 
         // ---- 2. DFL 解码 ----
@@ -2690,7 +2647,8 @@ static void* thread_b_infer(void* arg) {
                         (const float*)(*px->outputs)[px->ci].buf,
                         px->bnhwc, px->cnhwc, 640, px->cfg.min_score, 0.45f, dets);
         auto t2 = std::chrono::steady_clock::now();
-        rknn_outputs_release(px->ctx, (uint32_t)px->outputs->size(), px->outputs->data());
+        if (rknn_outputs_release(px->ctx, (uint32_t)px->outputs->size(), px->outputs->data()) < 0)
+            std::_Exit(EXIT_FAILURE);
 
         const double npu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         const double dec_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -3325,9 +3283,7 @@ static void* thread_c_display(void* arg) {
         }
 
         // ---- 发布到 9000 ----
-        // ★ 这一步放在 C 而不是 B：publish_detections 会拿 g_det_lock
-        //   并 broadcast 给所有 9000 客户端，属于"对外推送"，慢一点没关系，
-        //   不能让 B 等它（B 是控制的关键路径）。
+        // C 线程非阻塞广播，B 线程只负责推理与控制。
         publish_detections(r.frame_id, r.dets_in_orig, bgr.cols, bgr.rows);
 
         // ---- 还 Slot 回池 ----
@@ -3549,6 +3505,7 @@ int main(int argc, char* argv[]) {
     signal(SIGTERM, handle_signal);
     signal(SIGPIPE, SIG_IGN);
 
+    if (!g_detection.start(DETECT_PORT)) return 1;
     if (!load_model_file(MODEL_PATH)) return 1;
 
     rknn_context ctx = 0;
@@ -3676,11 +3633,7 @@ int main(int argc, char* argv[]) {
     //   /status 能读到 dropped 计数，/snapshot 返回 503 No Frame，
     //   一眼就知道"服务活着、是相机没出图"，而不是"什么都连不上"。
     pthread_t http_tid;
-    pthread_create(&http_tid, nullptr, http_server_thread, nullptr);
-
-    // 9000 检测流：与 gateway 协议一致，让 Agent / 既有客户端照常能连
-    pthread_t det_tid;
-    pthread_create(&det_tid, nullptr, detect_streamer_thread, nullptr);
+    if (pthread_create(&http_tid, nullptr, http_server_thread, nullptr)) std::_Exit(EXIT_FAILURE);
 
     // 控制面 9101（2026-12-09）：**独立端口独立线程**。
     // ★ 不能挂在 8080 上 —— 那个 HTTP 线程是单线程阻塞的，
@@ -3693,7 +3646,7 @@ int main(int argc, char* argv[]) {
         pthread_mutex_lock(&g_ctl.lock);
         g_ctl.target_cls = cfg.target_class;
         pthread_mutex_unlock(&g_ctl.lock);
-        pthread_create(&ctl_tid, nullptr, ctl_server_thread, nullptr);
+        if (pthread_create(&ctl_tid, nullptr, ctl_server_thread, nullptr)) std::_Exit(EXIT_FAILURE);
     } else {
         printf("[i] 控制面已关闭（--ctl-port 0），只能靠命令行参数调\n");
     }
@@ -3787,9 +3740,9 @@ int main(int argc, char* argv[]) {
            pipe_slots, pipe_slots * 5.1);
 
     pthread_t tid_a, tid_b, tid_c;
-    pthread_create(&tid_a, nullptr, thread_a_capture, &px);
-    pthread_create(&tid_b, nullptr, thread_b_infer,   &px);
-    pthread_create(&tid_c, nullptr, thread_c_display, &px);
+    if (pthread_create(&tid_a, nullptr, thread_a_capture, &px) ||
+        pthread_create(&tid_b, nullptr, thread_b_infer, &px) ||
+        pthread_create(&tid_c, nullptr, thread_c_display, &px)) std::_Exit(EXIT_FAILURE);
 
     // ---- 主线程只负责"等退出信号"----
     //
@@ -3808,7 +3761,7 @@ int main(int argc, char* argv[]) {
     //   ③ 最后 join
     //
     // ★ 为什么"只设 g_running=0"不够（这是最容易踩的坑）：
-    //   g_running 是 volatile sig_atomic_t，它**不会**触发任何条件变量通知。
+    //   g_running 是 std::atomic<bool>，它**不会**触发任何条件变量通知。
     //   如果某个线程正好在 `cv_.wait(lk, pred)` 里睡着，而 pred 里没有
     //   g_running（或者信号恰好落在"判完 pred、还没真正睡下去"那个窗口），
     //   它就永远醒不过来 —— 经典的 lost-wakeup。
@@ -3822,8 +3775,9 @@ int main(int argc, char* argv[]) {
     q1.close();
     q2.close();
     pool.close();
-    pthread_cond_broadcast(&g_jpeg_cond);    // 唤醒 /stream 里等待的 HTTP 线程
-    pthread_cond_broadcast(&g_det_cond);     // 唤醒 9000 里等待的线程
+    pthread_mutex_lock(&g_jpeg_lock);
+    pthread_cond_broadcast(&g_jpeg_cond);
+    pthread_mutex_unlock(&g_jpeg_lock);
 
     pthread_join(tid_a, nullptr);
     pthread_join(tid_b, nullptr);

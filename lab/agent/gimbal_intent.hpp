@@ -359,7 +359,8 @@ inline bool is_gimbal_topic(const std::string& q) {
     //
     //   判据收紧到「关闭动词 + 摄像头/相机」这个组合，
     //   不把裸"摄像头"也算进来 —— 否则「摄像头预览怎么样」这种纯查询会被误抓。
-    if (has_any(q, {"关闭", "关掉", "关"}) &&
+    if (!has_any(q, {"看板", "预览", "推流", "网关", "8080", "8090"}) &&
+        has_any(q, {"关闭", "关掉", "关"}) &&
         has_any(q, {"摄像头", "相机"})) return true;
 
     if (has_track_verb(q)) return true;                       // 已挖 trap
@@ -552,6 +553,76 @@ inline bool is_readonly_query(const std::string& q) {
                        "什么服务在跑", "哪些服务在跑", "服务在跑",
                        "谁在用", "谁占", "占用", "占多少", "用了多少",
                        "都有什么", "有什么东西在"});
+}
+
+// 设备写入的依据只来自本轮用户原话。状态、否定、方法咨询都不能授权写入。
+inline bool query_only(const std::string& q) {
+    return has_negation(q) || is_readonly_query(q) || is_meta_question(q) ||
+           is_question(q) || has_any(q, {"是否", "状态", "有没有", "已启动", "已停止",
+                                        "不要", "不想", "不用", "别把", "如果", "假如",
+                                        "能不能", "可不可以", "查看", "查询", "?", "？"});
+}
+
+inline std::string service_action(const std::string& q) {
+    if (query_only(q) || has_any(q, {"日志", "启动失败", "启动不了", "启动时间", "停止时间",
+                                     "不能", "不启动", "不开", "不关", "不停止"})) return "status";
+    // 语音服务启停会交接或终止当前控制台，必须点明它本身，不能把称呼当成宾语。
+    if (has_any(q, {"语音助手", "语音网关", "voice-gateway"})) {
+        std::string s = rstrip_punct(q);
+        for (auto prefix : {"请", "帮我", "把"}) {
+            if (s.find(prefix) == 0) s.erase(0, strlen(prefix));
+        }
+        for (std::string object : {"语音助手", "语音网关", "voice-gateway", "voice-gateway.service"}) {
+            for (auto verb : {"启动", "打开", "开启"})
+                if (s == verb + object || s == object + verb) return "start";
+            for (auto verb : {"停止", "关闭", "停掉", "关掉"})
+                if (s == verb + object || s == object + verb) return "stop";
+        }
+        return "status";
+    }
+    const bool stop = has_any(q, {"关闭", "关掉", "停掉", "停止", "暂停", "先停"});
+    const bool start = has_any(q, {"打开", "启动", "开启", "开一下", "开开", "开起来",
+                                   "切到", "换成", "开始运行", "用摄像头跑", "跑车辆检测"});
+    if (start == stop) return "status";
+    return start ? "start" : "stop";
+}
+
+inline std::string service_name(const std::string& q) {
+    if (has_any(q, {"语音助手", "语音网关", "voice-gateway"})) return "voice";
+    if (has_any(q, {"摄像头检测", "摄像头看板", "摄像头实时", "摄像头跑",
+                    "edgevision-dashboard-cam"})) return "dashboard_cam";
+    if (has_any(q, {"预览", "8080", "edgevision-preview"})) return "preview";
+    if (has_any(q, {"视频检测", "车辆视频", "视频流", "mp4", "录像", "看板",
+                    "8090", "车辆检测", "edgevision-dashboard"})) return "dashboard";
+    if (has_any(q, {"巡检守护", "edgevision-patrol"})) return "patrol";
+    if (has_any(q, {"推流", "9000", "网关", "edgevision"})) return "gateway";
+    return "";
+}
+
+inline std::string led_mode(const std::string& q) {
+    if (!has_any(q, {"灯", "LED", "led"}) || query_only(q)) return "";
+    if (!has_any(q, {"改成", "切换", "设为", "设成", "调成", "恢复", "打开", "关闭", "关掉",
+                     "关灯", "开灯", "点亮", "灭灯", "熄灭", "灯常亮", "灯急闪", "灯闪烁"})) return "";
+    if (has_any(q, {"关掉", "关闭", "关灯", "熄灭", "灭灯"})) return "off";
+    if (has_any(q, {"报警", "急闪", "爆闪"})) return "alarm";
+    if (has_any(q, {"心跳", "呼吸"})) return "heartbeat";
+    if (has_any(q, {"常亮", "打开", "开灯", "点亮"})) return "on";
+    return "";
+}
+
+inline bool allows_tool_write(const std::string& q, const std::string& tool,
+                              const std::string& name, const std::string& action,
+                              const std::string& target = "") {
+    if (q.empty() || action.empty() || query_only(q)) return false;
+    if (tool == "control_service")
+        return !name.empty() && name == service_name(q) && action == service_action(q)
+               && (action == "start" || action == "stop");
+    if (tool == "control_led") return action == led_mode(q);
+    if (tool != "control_gimbal" || !is_gimbal_topic(q)) return false;
+    if (action == "hold") return wants_hold(q);
+    if (action == "home") return wants_home(q);
+    return action == "track" && wants_action(q) && !target.empty() &&
+           !is_out_of_scope_desc(q) && target == extract_class(q);
 }
 
 // ---------------------------------------------------------------------------

@@ -31,17 +31,17 @@ case "$TARGET" in
     #   （gimbal_intent.hpp / 其他本地头）。改了头文件却只传 .cpp，
     #   板上编译**仍然用旧头**，编出来的二进制是"看起来更新了、行为没变"——
     #   比编译失败更难查：文件时间变了，人以为已经生效。
-    HEADERS="$LAB/agent/gimbal_intent.hpp"
+    HEADERS=("$LAB/agent/gimbal_intent.hpp" "$LAB/agent/led_control.hpp")
     REMOTE_DIR="/root/rkllm_deploy"
     REMOTE_SRC="$REMOTE_DIR/rkllm_embodied_agent.cpp"
     BIN="$REMOTE_DIR/rkllm_embodied_agent_p0"
-    CXXFLAGS="-O2"
+    CXXFLAGS="-O2 -std=c++17"
     LINK="-L. -lrkllmrt -Wl,-rpath=."
     UNIT="voice-gateway"
     ;;
   gateway)
     SRC="$LAB/voice/voice_gateway.cpp"
-    HEADERS=""
+    HEADERS=()
     REMOTE_DIR="/root"
     REMOTE_SRC="/root/voice_gateway.cpp"
     BIN="/root/voice_gateway"
@@ -56,66 +56,47 @@ esac
 
 [ -f "$SRC" ] || { echo "✗ 找不到源码: $SRC"; exit 1; }
 
-echo "→ 同步 $(basename "$SRC") → $HOST:$REMOTE_SRC"
-$SCP "$SRC" "$HOST:$REMOTE_DIR/__upload.tmp" || { echo "✗ 上传失败"; exit 1; }
+# 每次编译用独立目录。新头与源码放在一起，RKLLM SDK 仍取自板上原目录。
+stage=$($SSH "mktemp -d '$REMOTE_DIR/.build.XXXXXXXX'") || exit 1
+[[ "$stage" == "$REMOTE_DIR"/.build.???????? ]] || exit 1
+cleanup() {
+  $SSH "cd '$stage' && rm -f source.cpp build.bin gimbal_intent.hpp led_control.hpp && rmdir '$stage'" || true
+}
+trap cleanup EXIT
+echo "→ 上传并在板上编译 $(basename "$SRC")"
+$SCP "$SRC" "$HOST:$stage/source.cpp" || exit 1
+for h in "${HEADERS[@]}"; do
+  $SCP "$h" "$HOST:$stage/" || exit 1
+done
 
-# 依赖头文件：先传成 .hpp.tmp，编译成功后才改名覆盖（和 .cpp 同一套"先编译后替换"原则）。
-if [ -n "${HEADERS:-}" ]; then
-  for h in $HEADERS; do
-    [ -f "$h" ] || { echo "✗ 找不到头文件: $h"; exit 1; }
-    echo "→ 同步 $(basename "$h") → $HOST:$REMOTE_DIR/$(basename "$h")"
-    $SCP "$h" "$HOST:$REMOTE_DIR/__$(basename "$h").tmp" || { echo "✗ 头文件上传失败"; exit 1; }
-  done
-fi
-
-echo "→ 板上编译（编译失败会保留旧二进制）"
-# 注意：编译用的是**新头文件的临时名**。这里先做一次"预装"，
-# 把 .tmp 改名到位再去编译 —— 否则板上 include 的还是旧头。
-# 为保持"失败可回滚"，先把旧头备份成 .bak。
-if [ -n "${HEADERS:-}" ]; then
-  for h in $HEADERS; do
-    b="$(basename "$h")"
-    $SSH "cd '$REMOTE_DIR' && [ -f '$b' ] && cp -f '$b' '__$b.bak' || true; \
-          mv -f '__$b.tmp' '$b'"
-  done
-fi
-
-$SSH "cd '$REMOTE_DIR' && \
-  tr -d '\r' < __upload.tmp > __build.cpp && \
-  g++ $CXXFLAGS __build.cpp $LINK -o __build.bin 2>&1" | head -20
-
-if ! $SSH "[ -x '$REMOTE_DIR/__build.bin' ]"; then
-  echo "✗ 编译失败，旧二进制未动"
-  # 头文件回滚：把 .bak 还原，避免板上留下"头已换、二进制没换"的错配
-  if [ -n "${HEADERS:-}" ]; then
-    for h in $HEADERS; do
-      b="$(basename "$h")"
-      $SSH "cd '$REMOTE_DIR' && [ -f '__$b.bak' ] && mv -f '__$b.bak' '$b' || true"
-    done
-  fi
-  $SSH "rm -f '$REMOTE_DIR/__upload.tmp' '$REMOTE_DIR/__build.cpp'"
+# 检查本次编译的退出码。不能凭旧目录中是否有可执行文件判断成功。
+if ! $SSH "cd '$REMOTE_DIR' && g++ $CXXFLAGS -I. '$stage/source.cpp' $LINK -o '$stage/build.bin'" 2>&1 | sed -n '1,20p'; then
+  echo "✗ 编译失败，旧源码、头文件和二进制均未替换"
   exit 1
 fi
-
-if [ -n "${HEADERS:-}" ]; then
-  for h in $HEADERS; do
-    b="$(basename "$h")"
-    $SSH "rm -f '$REMOTE_DIR/__$b.bak'"
-  done
-fi
-
-$SSH "cd '$REMOTE_DIR' && mv -f __build.bin '$BIN' && mv -f __build.cpp '$REMOTE_SRC' && \
-  rm -f __upload.tmp && echo \"✓ 已替换 \$(basename '$BIN') (\$(stat -c%s '$BIN') 字节)\""
+$SSH "bash -se -- '$stage' '$REMOTE_SRC' '$BIN'" <<'REMOTE' || exit 1
+stage=$1
+src=$2
+bin=$3
+for h in "$stage"/*.hpp; do
+  if [ -f "$h" ]; then mv -f "$h" "$(dirname "$src")/"; fi
+done
+mv -f "$stage/source.cpp" "$src"
+mv -f "$stage/build.bin" "$bin"
+echo "✓ 已替换 $(basename "$bin") ($(stat -c%s "$bin") 字节)"
+REMOTE
 
 if [ "$RESTART" = "1" ]; then
   echo "→ 重启 $UNIT（就绪约需 70s）"
-  $SSH "systemctl restart $UNIT"
+  $SSH "systemctl restart $UNIT" || exit 1
+  invocation=$($SSH "systemctl show -p InvocationID --value $UNIT") || exit 1
+  [ -n "$invocation" ] || exit 1
   for i in $(seq 1 45); do
     sleep 2
-    if $SSH "journalctl -u $UNIT --no-pager -n 40 2>/dev/null | grep -q '麦克风已就绪'"; then
+    if $SSH "journalctl _SYSTEMD_INVOCATION_ID=$invocation --no-pager -n 40 2>/dev/null | grep -q '麦克风已就绪'"; then
       echo "✓ $UNIT 已就绪"; break
     fi
-    [ "$i" = "45" ] && echo "⚠ 等待超时，查: ssh $HOST 'journalctl -u $UNIT -n 30'"
+    if [ "$i" = "45" ]; then echo "✗ 等待超时，查: ssh $HOST 'journalctl -u $UNIT -n 30'"; exit 1; fi
   done
 fi
 

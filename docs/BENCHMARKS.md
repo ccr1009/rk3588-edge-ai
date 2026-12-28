@@ -2295,3 +2295,39 @@ done
 **同一个意图有无数种说法，靠 `find` 补永远补不完** —— 这一轮修了 4 条，
 下一轮换个说法还会错。真正的解法是把 2B 模型当意图分类器
 （输出结构化 intent，代码执行），而不是让它直接调工具。目前没做。
+
+### 2.30 网关、设备控制与语音互斥回归（2026-12-27，临时验证）
+
+RK3588 原生编译，使用工作区版本、真实 UVC 和 RKNN 模型。异步看板、MPP 和跟踪 CTest 依赖另行维护的实验代码。下列数据是功能性检查，不能用来推算吞吐或识别率。服务回归通过临时 systemd drop-in 选择测试二进制，窗口结束后移除。未替换板上正式程序和配置。
+
+| 检查 | 方法与结果 |
+| --- | --- |
+| 9000 | 两个订阅者各收 150 个完整 248 B 帧，序号均为 1–150。同时接入一个不读的客户端和 10 次短连接探针。SIGTERM 返回 0。 |
+| 故障传播 | 占用端口、错误设备、测试链接注入初始化和推理失败，四组均退出 1。推理失败时客户端收到 0 字节。注入只返回错误，不提供检测框。 |
+| 8088 与两个生产者 | 网关和云台分别启动。两个长连接都读到第 1 帧，8088 取到第 2 帧，原连接继续各收 30 帧。报警实读 0/255，常亮、熄灭、拒绝非法模式和恢复心跳均通过。 |
+| 8080 / 8090 | 相机使用 USB by-path。预览单张 JPEG 80,026 字节，异步看板两次采样间隔约 0.5 s，帧号 1→17。预览和云台都在空闲 HTTP 连接存在时通过 6 s 内正常退出检查。 |
+| 巡检 | 私有挂载隔离事件目录，临时阈值 20/18 °C，实际读数 37.0 °C，进入 THERMAL_ALERT，亮度 0/255。第二实例退出 3，首实例正常退出后心跳恢复。该试验只验证状态机，不代表芯片过热。 |
+| Agent | `regress.py` 34/34，`explore.py` 15 项探测和 3 项副作用检查通过。板端 CTest 3/3。closing、guard、routing、intent_negative、class_route、target_select 分别通过 25、49、50、83、134、43 条。 |
+| 语音父进程 | 用私有挂载切换 Agent，由真实 `voice_gateway --ask` 连续发问。启动推流、按单元名启动 edgevision、启动巡检均被互斥拒绝。预览占用相机时拒绝摄像头看板，随后仍返回芯片温度。此项未经过 ASR 或播报。 |
+| 声学自检 | by-path 解析为麦克风卡 3、播放卡 2。本轮 Headphone Jack 为 on，播放窗口相对末秒基线为 −2.2 dB，低于 8 dB 门槛。端到端脚本在前置检查退出，唤醒和播报仍待实测。 |
+| 部署 | 在板上临时目录测试 Agent 编译替换，随后故意令临时头文件编译失败，核对已安装的源文件、两个头文件和可执行文件校验值均未变。9 个 unit 经 `systemd-analyze verify` 无输出且返回 0。 |
+
+复现时从板端仓库根目录运行。需要本机 RKNN SDK、OpenCV 和已准备的模型。以下二进制仅用于测试，勿用 `fault` 替换服务程序。
+
+```bash
+set -e
+cpp=deploy/cpp
+flags=(-O2 -std=c++17 -pthread -I"$cpp/include" -I"$cpp/3rdparty/rknn_api/include")
+libs=(-lrknnrt $(pkg-config --cflags --libs opencv4))
+gw=(lab/vision/edgevision_gateway.cpp "$cpp"/src/{rknn_engine_dfl_free,postprocess_dfl_free}.cpp)
+g++ "${flags[@]}" -DENABLE_RKNN "${gw[@]}" "${libs[@]}" -o gateway
+g++ "${flags[@]}" -DENABLE_RKNN "${gw[@]}" lab/tests/gateway_fault.cpp \
+    -Wl,--wrap=rknn_run,--wrap=rknn_init "${libs[@]}" -o fault
+g++ "${flags[@]}" lab/agent/edgevision_agent_server.cpp -o rpc
+g++ "${flags[@]}" lab/vision/edgevision_preview_real.cpp "$cpp/src/postprocess_dfl_free.cpp" "${libs[@]}" -o preview
+g++ "${flags[@]}" esp32_gimbal/host/w4_edgevision_gimbal_preview.cpp "$cpp/src/postprocess_dfl_free.cpp" "${libs[@]}" -o gimbal
+cmake -S deploy/cpp -B build -DCMAKE_BUILD_TYPE=Release -DCROSS_COMPILE_RK3588=ON
+cmake --build build --target edgevision_dashboard -j4
+```
+
+继续按 [lab 实机硬件回归](../lab/README.md#实机硬件回归) 的命令运行。默认检查基础看板。复现异步看板数据需使用支持异步流水线的版本，在 check_live.py 的摄像头参数后追加 `--pipeline async`。Agent 回归在空闲板上执行 `python3 regress.py --keep` 和 `python3 explore.py --keep`，需将测试脚本和 systemd 指向同一版程序。测试会真实启停服务。声学测试先确认 TTS 正在运行、麦克风空闲、扬声器可被麦克风听到，再运行 `bash loop_check.sh -v` 和 `bash test_e2e.sh`。本机脱敏证据位于 `_test_results/review_JQmfMeL2/evidence/`。

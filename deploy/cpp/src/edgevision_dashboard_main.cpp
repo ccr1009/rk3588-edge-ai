@@ -296,6 +296,7 @@ static void http_server_thread() {
         // 客户端长期收不动就断开，避免线程永久卡在 send 上
         timeval tv{5, 0};
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
         ConnArg* a = new ConnArg{fd};
         pthread_t th;
@@ -457,7 +458,9 @@ int main(int argc, char** argv) {
     printf("==================================================================\n");
 
     // ---------------- 1. 视频源 / 摄像头 ----------------
-    bool is_cam = (args.video.rfind("/dev/video", 0) == 0);
+    struct stat input_stat{};
+    const bool known_source = stat(args.video.c_str(), &input_stat) == 0;
+    const bool is_cam = known_source && S_ISCHR(input_stat.st_mode);
     cv::VideoCapture cap;
     int src_w = 1280, src_h = 720;
     double src_fps = 30.0;
@@ -474,9 +477,14 @@ int main(int argc, char** argv) {
         cap.set(cv::CAP_PROP_FRAME_HEIGHT, 720);
         cap.set(cv::CAP_PROP_FPS, 30);
 
-        char cmd[128];
-        snprintf(cmd, sizeof(cmd), "v4l2-ctl -d %s --set-ctrl=exposure_auto_priority=0 >/dev/null 2>&1", args.video.c_str());
-        system(cmd);
+        // by-path 可能远长于固定命令缓冲区，使用解析后的 V4L2 节点。
+        char dev[4096];
+        if (realpath(args.video.c_str(), dev) && !strncmp(dev, "/dev/video", 10) &&
+            strspn(dev + 10, "0123456789") == strlen(dev + 10)) {
+            std::string cmd = std::string("v4l2-ctl -d ") + dev +
+                " --set-ctrl=exposure_auto_priority=0 >/dev/null 2>&1";
+            system(cmd.c_str());
+        }
 
         // 硬件预热 15 帧确保自动曝光收敛
         // ★ 这 15 帧也在解 MJPEG，也会抛 —— 裸 cap.read() 会让 --cam 模式启动即崩
@@ -585,6 +593,8 @@ int main(int argc, char** argv) {
     double capture_ms = 0, prep_ms = 0, npu_ms = 0, dfl_ms = 0, draw_ms = 0, enc_ms = 0,
            total_ms = 0;
 
+    unsigned failures = 0;
+    bool failed = false;
     while (g_running.load(std::memory_order_relaxed)) {
         const double t_frame0 = now_ms();
 
@@ -605,6 +615,11 @@ int main(int argc, char** argv) {
         }
         if (!read_ok) {
             if (is_cam) {
+                if (++failures >= 30) {
+                    fprintf(stderr, "[FAIL] 连续 30 次无法读取摄像头\n");
+                    failed = true;
+                    break;
+                }
                 usleep(5000);
                 continue;
             }
@@ -619,9 +634,11 @@ int main(int argc, char** argv) {
             }
             if (!again) {
                 fprintf(stderr, "[FAIL] 读取视频帧失败，重新回到开头依然失败，退出\n");
+                failed = true;
                 break;
             }
         }
+        failures = 0;
         capture_ms = now_ms() - t0;
 
         // ---- 6.2 预处理：缩放到推流分辨率 + letterbox 640 ----
@@ -839,5 +856,5 @@ int main(int argc, char** argv) {
     npu.release();
     printf("[DONE] 共处理 %llu 帧, 循环 %d 圈, 跨类别去重累计丢弃 %d 框\n",
            (unsigned long long)frame_id, loop_index, dropped_total);
-    return 0;
+    return failed ? 1 : 0;
 }

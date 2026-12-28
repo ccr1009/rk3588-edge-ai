@@ -42,9 +42,8 @@ StartLimitBurst=3
 #     表现为 `rkllm_init failed: -1` / `failed to malloc npu memory`。
 #
 #   所以这里必须声明式互斥，而不是靠人记得先停一个。
-#   配套的 After= 保证"先停完 voice-gateway，再启动本服务"。
+# 单向排序由 voice-gateway.service 的 After=edgevision.service 提供，避免双向依赖环。
 Conflicts=voice-gateway.service
-After=voice-gateway.service
 
 [Service]
 Type=simple

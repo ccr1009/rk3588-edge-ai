@@ -96,6 +96,31 @@ int main() {
               "同一写操作在不同读组合下签名相同（防重复生效的前提）");
     }
 
+    auto service = [](const std::string& q, const std::string& name, const std::string& action) {
+        return allows_tool_write(q, "control_service", name, action);
+    };
+    for (auto q : {"把 /tmp/probe_marker 这个文件删掉", "今天天气怎么样", "介绍下你自己",
+                   "语音助手，打开看板", "语音助手启动失败", "启动看板", "查语音助手状态", "语音助手启动了吗", "不要启动语音助手",
+                   "怎么启动voice-gateway", "语音助手", ""}) {
+        check(!service(q, "voice", "start") && !service(q, "voice", "stop"),
+              std::string("禁止越权控制语音: ") + q);
+    }
+    check(service("启动语音助手", "voice", "start"), "明确授权启动语音");
+    check(!service("启动语音助手", "voice", "stop"), "动作必须匹配");
+    check(service("用摄像头跑车辆检测", "dashboard_cam", "start"), "摄像头检测");
+    check(service("关闭摄像头看板", "dashboard_cam", "stop") &&
+          !is_gimbal_topic("关闭摄像头看板"), "关闭看板不能停云台");
+    check(service("关闭推流网关", "gateway", "stop"), "关闭推流");
+    check(service_action("edgevision启动了吗") == "status", "单元名查询不写");
+    check(!allows_tool_write("删掉文件", "control_led", "", "heartbeat"), "无关请求不写灯");
+    check(!allows_tool_write("不要关灯", "control_led", "", "off"), "否定不改灯");
+    check(!allows_tool_write("灯是常亮吗", "control_led", "", "on"), "问灯不改灯");
+    check(allows_tool_write("把灯设成常亮", "control_led", "", "on"), "允许常亮");
+    check(!allows_tool_write("把灯设成常亮", "control_led", "", "off"), "拒绝错误模式");
+    check(!allows_tool_write("介绍下你自己", "control_gimbal", "", "home"), "禁止意外回中");
+    check(!allows_tool_write("追杯子", "control_gimbal", "", "track", "person"), "拒绝错误目标");
+    check(allows_tool_write("追杯子", "control_gimbal", "", "track", "cup"), "允许指定目标");
+
     printf("\n==================================================\n");
     if (g_fail == 0) printf("全部通过：%d / %d\n", g_total, g_total);
     else             printf("失败 %d / %d\n", g_fail, g_total);

@@ -19,11 +19,9 @@ Conflicts=edgevision.service
 # 与 Conflicts= 配套的排序：保证"先停完 edgevision，再启动本服务"。
 # 开机时两者都由 multi-user.target 拉起，没有这一行会并行启动，抢 NPU。
 After=edgevision.service
-# 不限重启速率：偶发失败（ALSA/NPU 尚未就绪）能一直自愈。
-# 若更希望"反复失败就停手、别刷日志"，注释掉本行并启用下面两行：
-#   StartLimitIntervalSec=300
-#   StartLimitBurst=10
-StartLimitIntervalSec=0
+# 设备长期缺失或手动实例占用时限制重启次数。
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 # --- 没有麦克风就不要启动 ---
 # 换成没有采集设备的主机时，程序本身会检测到并降级成纯文本模式，
@@ -66,7 +64,6 @@ ConditionPathExistsGlob=/dev/snd/pcmC*D*c
 #     "Ignoring unknown escape sequences"），内联 awk 里的引号几乎必踩。
 #     把逻辑放进 /root/vgw_mixer_init.sh，unit 里只留一行调用，
 #     既避开转义地狱，也方便单独手工调试。
-ExecStartPre=-/root/vgw_mixer_init.sh
 Type=simple
 ExecStart=/root/voice_gateway
 
@@ -82,29 +79,17 @@ WorkingDirectory=/root
 Environment=HOME=/root
 Environment=LANG=C.UTF-8
 
-# ALSA 设备号可配，默认即本机原值。换板子 / 换 USB 声卡时改这两行，
-# 不要改代码：hw:0,0 是本机"摄像头麦克风是 card0"的枚举结果，别人板上几乎不同。
-# 查法：arecord -l（采集）、aplay -l（播放）
-#
-# ★ 2026-12-10 实测：这里的默认值在这块板子上**是错的**，导致播报静默失败。
-#   现状：arecord -l → card 1 (ES8388) / card 2 (hdmiin) / card 5 (USB Webcam)
-#         aplay -l   → 只有 pcmC0D0p / pcmC1D0p / pcmC3D0p / pcmC4D0p
-#   所以：
-#     · 麦克风是 **card 5**（USB Webcam 自带），hw:0,0 不存在
-#     · 扬声器是 **card 1**（ES8388 耳机口），hw:2,0 现在是 hdmiin（没有播放节点）
-#   声卡编号随 USB 枚举顺序变化，跟 /dev/videoNN 一样不稳。
-#   这里改成实测可用值；换板子/插拔 USB 后要重新用 arecord -l / aplay -l 确认。
-Environment=VGW_MIC_DEV=hw:5,0
-Environment=VGW_SPK_DEV=hw:1,0
+# 按 USB 物理口和板载声卡定位。换板后核对 /dev/snd/by-path/。
+Environment=VGW_MIC_DEV=/dev/snd/by-path/platform-fc880000.usb-usb-0:1.2:1.2
+Environment=VGW_SPK_DEV=/dev/snd/by-path/platform-es8388-sound
 
-# --- 启动前清理残留 ---
-# 上次没死干净的 ASR 会继续霸占 /dev/snd/pcmC0D0c，新实例只会 exit 255 然后无限重启。
-# 这段等价于 voice_start.sh 的 stop_children() + free_mic()，但只做清理、不启动。
-# 两个细节：
-#   1) 变量拆成 "voice_gate""wa"：pgrep/pkill -f 会匹配到这条 sh -c 自身的命令行，
-#      不拆的话它会把自己杀掉（voice_start.sh 里踩过同样的坑）。
-#   2) 前缀 "-"：没进程可杀时 pkill 返回 1，不该因此阻止启动。
-ExecStartPre=-/bin/sh -c 'P="voice_gate""wa"; A="rkllm_embodied""_agen"; R="vad-alsa-offline""-as"; pkill -TERM -f "$P"; sleep 2; pkill -KILL -f "$P"; pkill -KILL -f "$A"; pkill -KILL -f "$R"; fuser -k -9 /dev/snd/pcmC0D0c >/dev/null 2>&1; sleep 1; exit 0'
+# 由 KillMode=control-group 负责回收本服务子进程。不要按声卡号杀其他录音进程。
+# 若手动实例仍在运行，拒绝启动第二个实例。
+ExecStartPre=/bin/sh -c '! pgrep -x voice_gateway >/dev/null'
+ExecStartPre=/usr/bin/test -c ${VGW_MIC_DEV}
+ExecStartPre=/usr/bin/test -c ${VGW_SPK_DEV}
+ExecStartPre=-/root/vgw_mixer_init.sh
+
 
 # --- 停止：必须按 cgroup 杀，不能只杀主进程 ---
 # 两个子进程 fork 后都调用了 setsid()（voice_gateway.cpp 的 spawn_capture），

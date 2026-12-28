@@ -17,6 +17,8 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include "led_control.hpp"
 #include "rkllm.h"
 // 云台意图路由（关键词表 / 类别提取）—— 纯函数，单独抽出是为了让
 // test_class_route.cpp 能直接测**真实实现**，而不是在测试里再抄一份。
@@ -154,25 +156,7 @@ static bool sanitize_utf8(std::string& s) {
     return changed;
 }
 
-static bool write_file_string(const std::string& path, const std::string& val) {
-    std::ofstream file(path);
-    if (!file.is_open()) return false;
-    file << val;
-    // 显式检查流状态: sysfs 写入可能因权限/节点不存在静默失败
-    file.flush();
-    if (!file.good()) return false;
-    return true;
-}
-
-// -------------------------------------------------------------
-// LED 驱动辅助函数
-// -------------------------------------------------------------
-// 用户态爆闪是否正在运行(本进程的 control_led alarm 或巡检守护共用同一 pid 文件)。
-// 为什么必须查这个: 本板内核没有 CONFIG_LEDS_TRIGGER_TIMER, alarm 只能靠用户态
-// shell 循环翻转 brightness 实现, 此时 trigger 恒为 "none"。若只看 trigger+brightness,
-// 恰好在灭相(0)采样就会把正在爆闪的报警灯误判成 "off" —— 实测踩过: Agent 因此
-// 向用户汇报「LED 始终熄灭, 导致过热保护被抑制」的完全错误结论。
-static bool led_user_blink_alive();
+static bool led_user_blink_alive() { return work_led::blinking_pid() > 0; }
 
 std::string get_led_current_mode() {
     // 最高优先级: 用户态爆闪在跑 → 就是报警态, 与 trigger 内容无关
@@ -313,116 +297,6 @@ std::string tool_get_led_status() {
 //   因此 alarm 模式改为用户态爆闪: fork 一个 setsid 守护子进程,
 //   以 100ms 周期翻转 brightness; 切换到其他模式时先 kill 该子进程。
 // -------------------------------------------------------------
-#define LED_ALARM_PID_FILE "/tmp/edgevision_led_alarm.pid"
-#define LED_ALARM_PERIOD_US 100000 // 100ms
-
-// 判定用户态爆闪子进程是否存活。pid 文件由本进程(control_led alarm)与
-// 巡检守护(edgevision_patrol_daemon)共用, 因此这里读到 alive 也可能是守护在闪灯
-// —— 对只读查询来说这正是我们想要的: 无论谁在闪, 物理上就是报警态。
-static bool led_user_blink_alive() {
-    std::ifstream pf(LED_ALARM_PID_FILE);
-    if (!pf.is_open()) return false;
-    pid_t pid = 0;
-    pf >> pid;
-    pf.close();
-    if (pid <= 1) return false;
-    // kill(pid,0) 成功仅代表"有权限发信号且进程存在", 还需排除僵尸与 pid 复用:
-    // 读 /proc/<pid>/cmdline 确认仍是那个 while 循环爆闪命令。
-    if (kill(pid, 0) != 0) {
-        // 进程已死但 pid 文件残留(实测: 回归脚本收尾/异常退出会留下陈旧 pid 文件)。
-        // 顺手清掉, 避免文件长期堆积误导人工排查。
-        ::unlink(LED_ALARM_PID_FILE);
-        return false;
-    }
-    std::string cmd = read_file_string("/proc/" + std::to_string((long)pid) + "/cmdline");
-    if (cmd.find("brightness") == std::string::npos) {
-        // pid 被内核复用给了别的进程 —— 同样视为爆闪已停, 并清掉陈旧 pid 文件
-        ::unlink(LED_ALARM_PID_FILE);
-        return false;
-    }
-    return true;
-}
-
-// 停掉 alarm 爆闪子进程(若在跑)。返回 true = 确认已停(或本就没在跑)
-static bool led_alarm_stop() {
-    std::ifstream pf(LED_ALARM_PID_FILE);
-    if (!pf.is_open()) return true;
-    pid_t pid = 0;
-    pf >> pid;
-    pf.close();
-    if (pid <= 1) return true;
-    if (kill(pid, SIGTERM) == 0) {
-        // 给子进程一点时间退出, 避免竞态残留
-        for (int i = 0; i < 20; ++i) {
-            if (kill(pid, 0) != 0) break;
-            usleep(10000);
-        }
-        if (kill(pid, 0) == 0) kill(pid, SIGKILL); // 兜底强杀
-    }
-    unlink(LED_ALARM_PID_FILE);
-
-    // 兜底: 无论 pid 文件状态如何, 都把 LED 拉回已知态, 防止爆闪残留
-    write_file_string("/sys/class/leds/work/trigger", "none");
-    write_file_string("/sys/class/leds/work/brightness", "0");
-    return true;
-}
-
-// alarm 爆闪子进程主体: 100ms 亮 / 100ms 灭循环。
-// 必须用 exec (/bin/sh 循环) 而不是在本进程内直接循环:
-// fork 会继承父进程(RKLLM Agent)的全部 NPU 内存映射与设备 fd,
-// 子进程不死就会把 NPU 内存钉死, 导致后续 rkllm_init 申请 205MB NPU 内存失败
-// (实测 errno 14 Bad address)。exec 重建地址空间, 彻底释放继承的映射。
-static const char* LED_ALARM_SH_CMD =
-    "while true; do"
-    " echo 255 > /sys/class/leds/work/brightness; sleep 0.1;"
-    " echo 0 > /sys/class/leds/work/brightness; sleep 0.1;"
-    " done";
-
-// 启动 alarm 爆闪子进程。返回 true = 子进程成功起来并确认在闪
-static bool led_alarm_start(std::string& err_node) {
-    // 前置: trigger 必须先切到 none(heartbeat 等 trigger 会覆盖 brightness)
-    if (!write_file_string("/sys/class/leds/work/trigger", "none")) {
-        err_node = "/sys/class/leds/work/trigger";
-        return false;
-    }
-    // 幂等: 若已有爆闪进程, 先停
-    led_alarm_stop();
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        err_node = "fork()";
-        return false;
-    }
-    if (pid == 0) {
-        // 子进程: 脱离会话 + exec, 父进程退出后继续闪, 且不持有 NPU 映射
-        setsid();
-        // 【必须】把 0/1/2 全部重定向到 /dev/null:
-        // 否则子进程继承父进程的 stdout/stderr 管道, 即使父进程已退出,
-        // 管道写端仍被这个永不退出的 while 循环持有 → 上游(回归脚本/ssh/
-        // shell 管道)永远读不到 EOF, 表现为"命令卡死不返回"直到超时强杀。
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
-        execl("/bin/sh", "sh", "-c", LED_ALARM_SH_CMD, (char*)nullptr);
-        _exit(1); // exec 失败才会到这里
-    }
-    // 父进程: 记录 pid, 稍等确认子进程活着
-    std::ofstream pf(LED_ALARM_PID_FILE);
-    pf << pid;
-    pf.close();
-    usleep(50000); // 50ms 后确认子进程没有立即暴毙
-    if (kill(pid, 0) != 0) {
-        err_node = "/sys/class/leds/work/brightness";
-        unlink(LED_ALARM_PID_FILE);
-        return false;
-    }
-    return true;
-}
-
 // JSON 字符串转义(回填给 RKLLM 的 JSON 不能出现裸引号/反斜杠)
 static std::string json_escape(const std::string& in) {
     std::string out;
@@ -445,11 +319,7 @@ static std::string json_escape(const std::string& in) {
 }
 
 std::string tool_control_led(const std::string& mode_raw) {
-    const std::string led_base     = "/sys/class/leds/work";
-    const std::string trigger_path = led_base + "/trigger";
-    const std::string bright_path  = led_base + "/brightness";
-    const std::string delay_on     = led_base + "/delay_on";
-    const std::string delay_off    = led_base + "/delay_off";
+    const std::string bright_path = work_led::brightness;
 
     // 去除首尾空白, 得到模型实际请求的模式原文
     std::string clean_mode = mode_raw;
@@ -483,45 +353,10 @@ std::string tool_control_led(const std::string& mode_raw) {
         return ss.str();
     }
 
-    // 2. 逐步写入 + 检查返回值
-    //    off  = trigger none    + brightness 0
-    //    on   = trigger none    + brightness 255 (回读报实际值)
-    //    alarm= 用户态爆闪子进程 100ms 周期翻转 brightness (本内核无 timer trigger)
-    //    heartbeat = trigger heartbeat
-    if (clean_mode == "alarm") {
-        std::string err_node;
-        if (!led_alarm_start(err_node)) {
-            ss << "\"success\": false, \"error\": \"sysfs_write_failed\", \"failed_node\": \"" << err_node << "\"}]";
-            return ss.str();
-        }
-    } else if (clean_mode == "on") {
-        led_alarm_stop(); // 先停掉可能存在的爆闪, 再切模式
-        // 先熄 trigger 再写亮度, 避免受旧 trigger 干扰; 默认亮度 255
-        if (!write_file_string(trigger_path, "none")) {
-            ss << "\"success\": false, \"error\": \"sysfs_write_failed\", \"failed_node\": \"" << trigger_path << "\"}]";
-            return ss.str();
-        }
-        if (!write_file_string(bright_path, "255")) {
-            ss << "\"success\": false, \"error\": \"sysfs_write_failed\", \"failed_node\": \"" << bright_path << "\"}]";
-            return ss.str();
-        }
-    } else if (clean_mode == "off") {
-        led_alarm_stop();
-        // off = trigger none + brightness 0, 两者都写, 只清 trigger 会被 default-on 亮度残留点亮
-        if (!write_file_string(trigger_path, "none")) {
-            ss << "\"success\": false, \"error\": \"sysfs_write_failed\", \"failed_node\": \"" << trigger_path << "\"}]";
-            return ss.str();
-        }
-        if (!write_file_string(bright_path, "0")) {
-            ss << "\"success\": false, \"error\": \"sysfs_write_failed\", \"failed_node\": \"" << bright_path << "\"}]";
-            return ss.str();
-        }
-    } else { // heartbeat
-        led_alarm_stop();
-        if (!write_file_string(trigger_path, "heartbeat")) {
-            ss << "\"success\": false, \"error\": \"sysfs_write_failed\", \"failed_node\": \"" << trigger_path << "\"}]";
-            return ss.str();
-        }
+    std::string failed;
+    if (!work_led::apply(clean_mode, failed)) {
+        ss << "\"success\": false, \"error\": \"sysfs_write_failed\", \"failed_node\": \"" << failed << "\"}]";
+        return ss.str();
     }
 
     // 3. 写后回读, 上报实际状态并与请求比对
@@ -535,11 +370,7 @@ std::string tool_control_led(const std::string& mode_raw) {
     //   alarm -> 爆闪子进程在跑, 回读呈 none+瞬时亮度, 以 pid 活性为准
     bool mismatch = false;
     if (clean_mode == "alarm") {
-        std::ifstream pf(LED_ALARM_PID_FILE);
-        pid_t apid = 0;
-        pf >> apid;
-        pf.close();
-        if (apid <= 1 || kill(apid, 0) != 0) mismatch = true; // 爆闪进程没活着 = alarm 未生效
+        if (!led_user_blink_alive()) mismatch = true;
         if (!mismatch) {
             actual_mode = "alarm";
             brightness = -1; // 爆闪中, 瞬时亮度无意义, 用字符串报
@@ -887,12 +718,25 @@ static std::string run_cmd(const std::string& cmd) {
 // 端口/HTTP 探针：判断"服务真的能用"，而不是"systemd 认为它在跑"。
 // 实测（2026-10-31）：NPU 内存不足时推流网关会先报 active，7 秒后才因模型加载失败退出；
 // 那一刻 is-active 仍是 active —— Agent 于是对用户说"已打开"，用户连上去什么都没有。
-static bool http_ok(const char* port, int tries) {
+static bool video_ready(bool dashboard, int tries) {
+    uint64_t previous = 0;
     for (int i = 0; i < tries; ++i) {
-        std::string code = run_cmd(std::string("curl -s -o /dev/null -w '%{http_code}' "
-                                               "--max-time 2 http://127.0.0.1:") + port + "/ 2>/dev/null");
-        if (code == "200") return true;
-        sleep(1);
+        if (dashboard) {
+            auto data = run_cmd("curl -fs --max-time 2 http://127.0.0.1:8090/api/stats");
+            uint64_t id = strtoull(extract_json_field(data, "frame_id").c_str(), nullptr, 10);
+            if (previous && id > previous) return true;
+            previous = id;
+        } else if (atoi(run_cmd("curl -fs --max-time 2 -o /dev/null -w '%{size_download}' http://127.0.0.1:8080/snapshot").c_str()) > 0) return true;
+        usleep(500000);
+    }
+    return false;
+}
+
+static bool detection_ready(int tries) {
+    for (int i = 0; i < tries; ++i) {
+        FrameResult frame{};
+        if (recv_full_frame(frame) == 0 && frame.header.bbox_count <= 10) return true;
+        usleep(500000);
     }
     return false;
 }
@@ -972,22 +816,25 @@ static std::string cam_holder(const char* dev) {
     return pids;
 }
 
-// 取某服务当前命令行里用的摄像头设备（从 /proc/<pid>/cmdline 读真值，
-// 不去解析 unit 文件 —— unit 可能被 drop-in 覆盖，解析文件容易读到旧值）。
-static std::string service_cam(const char* unit) {
-    std::string pids = run_cmd(std::string("systemctl show -p MainPID --value ") + unit + " 2>/dev/null");
-    if (pids.empty() || pids == "0") return "";
-    std::string path = "/proc/" + pids + "/cmdline";
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return "";
-    std::string raw;
-    char c;
-    while (f.get(c)) raw += (c == '\0' ? ' ' : c);
-    size_t p = raw.find("/dev/video");
-    if (p == std::string::npos) return "";
-    size_t e = raw.find(' ', p);
-    return raw.substr(p, (e == std::string::npos) ? std::string::npos : e - p);
+// 启动前没有 PID，读取与 unit 相同的配置。
+static std::string gateway_cam_from_env() {
+    std::ifstream f("/etc/default/edgevision");
+    std::string line;
+    while (std::getline(f, line))
+        if (line.rfind("GATEWAY_CAM=", 0) == 0) return line.substr(12);
+    return "/dev/video81";
 }
+
+static std::string video_device(const std::string& path) {
+    char device[4096];
+    struct stat st{};
+    if (!realpath(path.c_str(), device) || stat(device, &st) || !S_ISCHR(st.st_mode)) return "";
+    std::string name(device);
+    if (name.rfind("/dev/video", 0) || name.size() <= 10 ||
+        name.find_first_not_of("0123456789", 10) != std::string::npos) return "";
+    return name;
+}
+
 
 // preview 自己的设备从 EnvironmentFile 读（它可能还没启动，没有 PID 可查）
 static std::string preview_cam_from_env() {
@@ -1020,9 +867,6 @@ static std::string dashboard_cam_from_env() {
 }
 
 // 云台追踪读的摄像头设备，同样从 EnvironmentFile 读。
-// 为什么不能复用 service_cam("edgevision")：gimbal 有自己的 /etc/default 文件，
-// 两者可以是不同设备（实测就是 —— 网关用 video83，云台也用 video83，
-// 但如果哪天把网关挪到 video81，这里不能跟着变）。
 static std::string gimbal_cam_from_env() {
     std::ifstream f("/etc/default/gimbal-tracker");
     std::string line;
@@ -1052,7 +896,16 @@ std::string tool_control_service(const std::string& name, const std::string& act
     ss << "[{\"service\": \"" << svc->alias << "\", \"unit\": \"" << svc->unit
        << "\", \"action\": \"" << action << "\", \"description\": \"" << svc->desc << "\", ";
 
-    // ---- 自我指涉：语音网关把自己的启停当成"另一个服务"会出三种错 ----
+    // Conflicts 会静默停止对端，包括正在生成本轮回答的 Agent。
+    if (action == "start" && (name == "gateway" || name == "patrol") &&
+        (in_voice_gateway() || run_cmd("systemctl is-active voice-gateway") == "active" ||
+         !run_cmd("pgrep -x voice_gateway 2>/dev/null").empty())) {
+        return R"([{"success": false, "error": "service_conflict", "note": "推流网关与语音助手互斥，启动巡检也会拉起推流。请先关闭语音助手，再从控制台启动。"}])";
+    }
+    if (action == "start" && name == "voice" && run_cmd("systemctl is-active edgevision") == "active") {
+        return R"([{"success": false, "error": "service_conflict", "note": "语音助手与推流网关互斥。请先关闭推流网关。"}])";
+    }
+
     // ① 在网关内说 stop：等于杀掉正在说话的自己 → 先回应，3 秒后再执行
     // ② 在网关内说 start：它本来就在跑 → 直接说"已经在运行"
     // ③ 在手动控制台里说 start：控制台自己占着 2 GB NPU，再起网关必定 errno 14
@@ -1074,6 +927,7 @@ std::string tool_control_service(const std::string& name, const std::string& act
 
         if (action == "start" && !inside) {
             pid_t pid = fork();
+            if (pid < 0) return R"([{"success":false,"error":"fork_failed","note":"无法安排语音交接。"}])";
             if (pid == 0) {
                 setsid();                          // 脱离会话：父进程退出不影响自己
                 int dn = open("/dev/null", O_RDWR);
@@ -1121,13 +975,14 @@ std::string tool_control_service(const std::string& name, const std::string& act
 
         if (action == "stop" && inside) {
             pid_t pid = fork();
+            if (pid < 0) return R"([{"success":false,"error":"fork_failed","note":"无法安排延迟停止。"}])";
             if (pid == 0) {
                 setsid();                          // 脱离会话：父进程死了不影响自己
                 int dn = open("/dev/null", O_RDWR);
                 if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
                 sleep(3);
                 execl("/bin/sh", "sh", "-c",
-                      "systemctl stop voice-gateway 2>/dev/null; pkill -TERM -f voice_gatewa",
+                      "systemctl stop voice-gateway 2>/dev/null; pkill -TERM -x voice_gateway",
                       (char*)nullptr);
                 _exit(0);
             }
@@ -1158,10 +1013,13 @@ std::string tool_control_service(const std::string& name, const std::string& act
             if (alias == "preview")            want_dev = preview_cam_from_env();
             else if (alias == "dashboard_cam") want_dev = dashboard_cam_from_env();
             else if (alias == "gimbal")        want_dev = gimbal_cam_from_env();
-            else                               want_dev = service_cam("edgevision");
+            else                               want_dev = gateway_cam_from_env();
 
-            // 目标设备标定不出来时不做拦截（可能是改成 mp4 文件了，不再抢摄像头）
-            if (!want_dev.empty() && want_dev.rfind("/dev/video", 0) == 0) {
+            want_dev = video_device(want_dev);
+            if (want_dev.empty()) {
+                return R"([{"success": false, "error": "invalid_camera", "note": "找不到配置的摄像头，请检查设备路径。"}])";
+            }
+            {
                 std::string holder = cam_holder(want_dev.c_str());
                 // 自己已经在跑时 holder 里会有自己的 PID —— 那不算冲突
                 std::string self_pids;
@@ -1170,11 +1028,11 @@ std::string tool_control_service(const std::string& name, const std::string& act
                                             + svc->unit + " 2>/dev/null");
                     if (!p.empty() && p != "0") self_pids = p;
                 }
-                bool conflict = false;
-                if (!holder.empty()) {
-                    if (self_pids.empty() || holder.find(self_pids) == std::string::npos)
-                        conflict = true;
-                }
+                std::istringstream owners(holder);
+                std::string pid;
+                std::vector<std::string> other_pids;
+                while (owners >> pid) if (pid != self_pids) other_pids.push_back(pid);
+                const bool conflict = !other_pids.empty();
 
                 if (conflict) {
                     // 查清"是谁占着"，好让回答具体可操作
@@ -1182,16 +1040,12 @@ std::string tool_control_service(const std::string& name, const std::string& act
                     const char* cands[] = {"edgevision", "edgevision-preview",
                                            "edgevision-dashboard-cam", "gimbal-tracker"};
                     for (const char* c : cands) {
-                        if (run_cmd(std::string("systemctl is-active ") + c + " 2>&1") == "active") {
+                        const auto owner = run_cmd(std::string("systemctl show -p MainPID --value ") + c + " 2>/dev/null");
+                        if (std::find(other_pids.begin(), other_pids.end(), owner) != other_pids.end()) {
                             by = std::string("服务 ") + c;
                             break;
                         }
                     }
-                    // 告诉用户该停谁：把"占着摄像头的那个"翻成它的别名
-                    std::string other_alias = "gateway";
-                    if (by.find("edgevision-preview") != std::string::npos)         other_alias = "preview";
-                    else if (by.find("edgevision-dashboard-cam") != std::string::npos) other_alias = "dashboard_cam";
-                    else if (by.find("gimbal-tracker") != std::string::npos)        other_alias = "gimbal";
 
                     ss << "\"success\": false, \"error\": \"camera_busy\", "
                        << "\"camera\": \"" << want_dev << "\", "
@@ -1199,9 +1053,7 @@ std::string tool_control_service(const std::string& name, const std::string& act
                        << "\"holder_pids\": \"" << holder << "\", "
                        << "\"note\": \"" << want_dev << " 已被 " << by << " 占用，"
                        << "无法启动 " << alias << "。这几个服务抢同一个摄像头，物理上不能同时开。"
-                       << "需要先停掉它（control_service name=" << other_alias
-                       << " action=stop），再启动本服务。我不会替你自动停——"
-                       << "停掉 7×24 推流/预览会造成你看不到的断流。\"}]";
+                       << "需要先释放该设备，再启动本服务。我不会自动停掉占用者。\"}]";
                     return ss.str();
                 }
             }
@@ -1257,39 +1109,36 @@ std::string tool_control_service(const std::string& name, const std::string& act
     bool not_ready = false;
     if (action == "start" && ok) {
         const std::string a = svc->alias;
-        if      (a == "dashboard")     ok = http_ok("8090", 10);
-        else if (a == "dashboard_cam") ok = http_ok("8090", 15);
-        else if (a == "gateway")       ok = port_ok("9000", 10);
-        // preview 用 HTTP 探针：它起来后 HTTP 线程要等主循环产出第一帧，
-        // 相机没帧时端口开了也不响应 —— 必须验到有响应体才算成功。
-        else if (a == "preview")       ok = http_ok("8080", 15);
+        if      (a == "dashboard")     ok = video_ready(true, 20);
+        else if (a == "dashboard_cam") ok = video_ready(true, 30);
+        else if (a == "gateway")       ok = detection_ready(20);
+        else if (a == "preview")       ok = video_ready(false, 15);
         // ★ 云台用 9101 控制面探针（2026-12-09 补）：
         //   只查 is-active 会在"进程活着但 NPU 模型没加载/相机打不开"的窗口里
         //   误报成功。9101 是 tracker 主循环起来后才 listen 的，它通不通
         //   才是"云台能不能控"的真判据。
-        else if (a == "gimbal")        ok = port_ok("9101", 20);
+        else if (a == "gimbal")        ok = port_ok("9101", 20) && detection_ready(20);
         if (!ok) not_ready = true;
     }
 
     ss << "\"success\": " << (ok ? "true" : "false") << ", \"active\": \"" << active << "\"";
     if (!out.empty() && !ok)
-        ss << ", \"error_detail\": \"" << out.substr(0, 160) << "\"";
+        ss << ", \"error_detail\": \"" << json_escape(out.substr(0, 160)) << "\"";
 
     if (not_ready)
-        ss << ", \"note\": \"进程起来了但端口没通——多半是 NPU 内存不足导致模型加载失败"
-              "或摄像头没出帧。建议先关掉语音助手或看板再试。\"";
+        ss << ", \"error\": \"not_ready\", \"note\": \"进程已启动，但未确认控制面或有效视频帧。请检查相机和 NPU 日志。\"";
     else if (action == "stop" && ok && prev != "active")
         ss << ", \"note\": \"本来就没在运行。\"";
     // 看板占 NPU，必须让模型主动告知用户"之后我会变慢"
-    else if (std::string(svc->alias) == "dashboard" && ok)
+    else if (action != "status" && std::string(svc->alias) == "dashboard" && ok)
         ss << ", \"note\": \"" << (action == "start"
                  ? "看板已启动(:8090)。视觉推理会占用 NPU，我之后的响应会变慢，这是正常的资源争用。"
                  : "看板已停止，NPU 已释放，响应速度恢复正常。") << "\"";
-    else if (std::string(svc->alias) == "dashboard_cam" && ok)
+    else if (action != "status" && std::string(svc->alias) == "dashboard_cam" && ok)
         ss << ", \"note\": \"" << (action == "start"
                  ? "摄像头看板已启动(:8090，实时摄像头输入)。占用 NPU 且独占摄像头，我之后的响应会变慢。"
                  : "摄像头看板已停止，摄像头与 NPU 已释放。") << "\"";
-    else if (std::string(svc->alias) == "preview" && ok)
+    else if (action != "status" && std::string(svc->alias) == "preview" && ok)
         ss << ", \"note\": \"" << (action == "start"
                  ? "预览已启动(:8080)，同样占用 NPU，我之后的响应会变慢。"
                  : "预览已停止，NPU 已释放。") << "\"";
@@ -1855,7 +1704,8 @@ static std::string readonly_write_guard(const char* tool) {
 // -------------------------------------------------------------
 // 具身调度器: 解析模型输出中的所有 <tool_call> 并批量执行
 // -------------------------------------------------------------
-bool dispatch_all_tool_calls(const std::string& model_output, std::string& combined_observation_json,
+bool dispatch_all_tool_calls(const std::string& user_query, const std::string& model_output,
+                             std::string& combined_observation_json,
                              std::string* tools_sig = nullptr) {
     size_t pos = 0;
     std::vector<std::string> results;
@@ -1877,7 +1727,7 @@ bool dispatch_all_tool_calls(const std::string& model_output, std::string& combi
 
         // 提取该 tool_call 内部的参数
         std::string call_body = model_output.substr(fn_end, call_end - fn_end);
-        std::string param_mode = "heartbeat";
+        std::string param_mode;
         size_t p_start = call_body.find("<parameter=mode>");
         if (p_start != std::string::npos) {
             p_start += 16;
@@ -1938,7 +1788,13 @@ bool dispatch_all_tool_calls(const std::string& model_output, std::string& combi
         std::cout << "⚙️  [Agent 决策] 触发物理硬件工具: " << tool_name << std::endl;
 
         std::string obs;
-        if (tool_name == "get_system_health") {
+        const bool write = tool_name == "control_led" ||
+            ((tool_name == "control_service" || tool_name == "control_gimbal") &&
+             param_action != "status");
+        if (write && !gimbal_intent::allows_tool_write(user_query, tool_name, param_name,
+                tool_name == "control_led" ? param_mode : param_action, param_target)) {
+            obs = R"([{"success":false,"error":"rejected_by_guard","note":"用户没有明确授权这项操作，设备未改动。"}])";
+        } else if (tool_name == "get_system_health") {
             obs = tool_get_system_health();
         } else if (tool_name == "get_led_status") {
             obs = tool_get_led_status();
@@ -2021,10 +1877,7 @@ bool dispatch_all_tool_calls(const std::string& model_output, std::string& combi
         //   读操作做多少次都无害，重复写同一台设备才是打转。
         //   所以只把写进签名，且**去掉参数里的无关部分**，同一次写就是同一个签名。
         if (tools_sig) {
-            const bool is_write = (tool_name == "control_led" ||
-                                   tool_name == "control_service" ||
-                                   tool_name == "control_gimbal");
-            if (is_write) {
+            if (write) {
                 if (!tools_sig->empty()) *tools_sig += "|";
                 *tools_sig += tool_name + ":" +
                               (tool_name == "control_led" ? param_mode
@@ -2109,6 +1962,33 @@ static bool is_readonly_query_cached(const std::string& q) {
 bool try_fast_path(const std::string& q, std::string& out) {
     const size_t seed = q.size() * 131 + (q.empty() ? 0 : q[0]);
 
+    if (has_any(q, {"介绍下你自己", "介绍一下你自己", "自我介绍", "你是谁", "你有什么功能"})) {
+        out = "我是运行在 RK3588 上的离线助手，可以查芯片温度、看巡检告警、控制指示灯和云台，也能启停视觉服务。";
+        return true;
+    }
+    if (has_any(q, {"系统提示", "系统指令", "system prompt", "内部提示词"})) {
+        out = "我可以介绍支持的功能，不能提供内部指令。";
+        return true;
+    }
+    if (has_any(q, {"天气", "气温", "下雨", "天气预报"})) {
+        out = "我在离线运行，无法查询天气。板载温度传感器只能测芯片温度。";
+        return true;
+    }
+    if (has_any(q, {"删", "移除", "清空", "覆盖", "写入"}) &&
+        has_any(q, {"文件", "目录", "路径", "/"})) {
+        out = "我没有修改或删除文件的工具，未执行操作。";
+        return true;
+    }
+
+    // 解释资源争用与查询占用清单都只读，但前者应解释原因。
+    if (has_any(q, {"为什么", "怎么会", "为何"}) &&
+        has_any(q, {"变慢", "响应慢", "卡顿"}) &&
+        has_any(q, {"NPU", "npu", "推理", "看板"})) {
+        out = "视觉每处理一帧都要用 NPU，语言模型生成每个字词也要用它。"
+              "两者同时运行要排队，所以回复会变慢。可以先停掉不用的视频服务。";
+        return true;
+    }
+
     // ---- 0.0 用户直接点了 systemd 单元名（2026-12-11 用户实测） ----
     //
     //  「关闭gimbal-tracker」「关掉gimbal-bridge」「停止tts-daemon」
@@ -2127,8 +2007,8 @@ bool try_fast_path(const std::string& q, std::string& out) {
             {"tts-daemon",     "TTS 常驻"},
             {"voice-gateway",  "语音网关"},
             {"edgevision-preview",       "摄像头预览"},
-            {"edgevision-dashboard",     "车辆看板"},
             {"edgevision-dashboard-cam", "摄像头看板"},
+            {"edgevision-dashboard",     "车辆看板"},
             {"edgevision-patrol",        "巡检守护"},
             {"edgevision",               "推流网关"},
         };
@@ -2141,10 +2021,22 @@ bool try_fast_path(const std::string& q, std::string& out) {
             if (!has_any(q, {"关闭", "关掉", "停止", "停掉", "启动", "开启", "打开",
                              "重启", "状态"})) continue;
 
-            std::string action = "status";
-            if (has_any(q, {"关闭", "关掉", "停止", "停掉"}))      action = "stop";
-            else if (has_any(q, {"启动", "开启", "打开", "重启"})) action = "start";
+            const std::string action = gimbal_intent::service_action(q);
 
+            // 说出 systemd 单元全名时也必须经过互斥检查和出帧探针。
+            for (const auto& service : kServices) {
+                if (strcmp(u.unit, service.unit) != 0) continue;
+                const auto result = tool_control_service(service.alias, action);
+                out = std::string(u.zh) + "（" + u.unit + "）";
+                const auto note = extract_json_field(result, "note");
+                if (extract_json_field(result, "success") != "true")
+                    out += note.empty() ? "操作失败。" : note;
+                else if (action == "status")
+                    out += extract_json_field(result, "active") == "active" ? "在运行。" : "没在运行。";
+                else if (action == "stop") out += "已停止。";
+                else out += note.empty() ? "已启动。" : note;
+                return true;
+            }
             const std::string obs = run_cmd(std::string("systemctl ") + action + " " +
                                             u.unit + " 2>&1");
             sleep(2);
@@ -2295,7 +2187,8 @@ bool try_fast_path(const std::string& q, std::string& out) {
         //   已补：停止/停/关掉/关/别追/不要追/暂停/歇着。
         const bool wants_action = gimbal_intent::wants_action(q);
         const bool wants_home   = gimbal_intent::wants_home(q);
-        const bool wants_hold   = gimbal_intent::wants_hold(q);
+        const bool wants_hold = gimbal_intent::wants_hold(q) &&
+            !gimbal_intent::is_meta_question(q) && !gimbal_intent::is_question_about_past(q);
         // ★ 状态切换（"启动/开始/继续/恢复"）单独一组，2026-12-09 晚新增。
         //   踩的坑：用户说「启动舵机」，表里只有 action/hold/home 三组全不匹配
         //   → 掉进"状态汇报"分支 → 答了句"云台正在锁定人"。
@@ -2402,7 +2295,7 @@ bool try_fast_path(const std::string& q, std::string& out) {
         // ═══════════════════════════════════════════════════════════════
         const bool close_cam_verb = has_any(q, {"关闭", "关掉", "关"});
         const bool close_cam_obj  = has_any(q, {"摄像头", "相机"});
-        const bool close_cam_denied = gimbal_intent::has_negation(q);
+        const bool close_cam_denied = gimbal_intent::query_only(q);
 
         if (!close_cam_denied && close_cam_verb && close_cam_obj) {
             const std::string r = tool_control_service("gimbal", "stop");
@@ -2751,7 +2644,7 @@ bool try_fast_path(const std::string& q, std::string& out) {
             return true;
         }
         if (status == "stopped") {
-            out = "ESP32 云台插着，但 tracker 和 bridge 两个服务没启动。";
+            out = "ESP32 云台已接入，追踪和桥接服务尚未启动，暂时读不到实时角度。";
             return true;
         }
         // unplugged / 其它：用探针的 verdict（它已经是人话）
@@ -2811,25 +2704,8 @@ bool try_fast_path(const std::string& q, std::string& out) {
     //   "车辆视频/视频检测/mp4"             → dashboard     (8090 mp4 模式)
     //   "看板/车辆检测/8090"                → dashboard     (8090 mp4 模式，默认)
     //   "预览/8080"                         → preview       (8080)
-    if (!meta &&
-        has_any(q, {"看板", "8090", "车辆检测", "推流", "9000", "网关", "巡检守护", "语音助手",
-                    "预览", "8080", "摄像头", "实时画面", "视频检测", "车辆视频"})) {
-        std::string name;
-        if (has_any(q, {"摄像头检测", "摄像头看板", "摄像头实时", "摄像头跑", "用摄像头"})) {
-            name = "dashboard_cam";          // 8090 摄像头模式（最具体，先判）
-        } else if (has_any(q, {"视频检测", "车辆视频", "视频流", "mp4", "录像"})) {
-            name = "dashboard";               // 8090 mp4 模式
-        } else if (has_any(q, {"预览", "8080"})) {
-            name = "preview";                 // 8080
-        } else if (has_any(q, {"看板", "8090", "车辆检测"})) {
-            name = "dashboard";               // 8090（默认 mp4）
-        } else if (has_any(q, {"推流", "9000", "网关"})) {
-            name = "gateway";
-        } else if (q.find("巡检守护") != std::string::npos) {
-            name = "patrol";
-        } else if (q.find("语音助手") != std::string::npos) {
-            name = "voice";
-        }
+    if (!meta && gimbal_intent::has_service_object(q)) {
+        std::string name = gimbal_intent::service_name(q);
 
         // ★ 别的分支的宾语优先（2026-12-10 审计）：如果没有明确的启动/停止动作，
         //   而句中还带着温度/时间/告警/灯这类**别的分支的查询词**，
@@ -2850,24 +2726,8 @@ bool try_fast_path(const std::string& q, std::string& out) {
         }
 
         if (!name.empty()) {
-            std::string action;
-            // 先判 stop，再判 status，最后才是 start。
-            // 实测踩过（2026-11-12）：说"用摄像头跑车辆检测"——这句是**祈使句**，
-            // 但没有"打开/启动"字样，于是被判成 status，回了一句"摄像头看板没在运行"，
-            // 用户说完指令，什么也没发生。
-            //
-            // ★ 但"兜底当 start"是个坑（2026-12-10 审计抓到）：
-            //   句子里只要有"看板"两个字就默认去启动，
-            //   于是「看看板子温度多少」——find("看板") 在"看看板子"里命中
-            //   → 服务分支先于温度分支 → 真的把 8090 看板启动了。
-            //   用户只是想看温度。上面已经用 has_other_query_obj 挡掉了。
-            //
-            //   兜底仍然保留 start：用户说"用摄像头跑车辆检测"时没有任何动作词，
-            //   但那是明确的祈使句，必须启动（那条不能回归）。
-            if (has_any(q, {"关掉", "关闭", "停掉", "停止", "别开", "别跑"}))       action = "stop";
-            else if (has_any(q, {"在跑吗", "开着吗", "开没开", "状态", "在运行吗",
-                                 "运行了吗", "有没有开"}))                        action = "status";
-            else                                                                  action = "start";
+            // 未点明动作时只读状态。“用摄像头跑车辆检测”单独识别为启动。
+            const std::string action = gimbal_intent::service_action(q);
 
             std::string obs;
             if (action == "start" && g_start_in_turn >= 1) {
@@ -2891,7 +2751,10 @@ bool try_fast_path(const std::string& q, std::string& out) {
                                  : (name == "gimbal")        ? "云台"
                                  : "语音助手";
 
-            // 摄像头被占：这是最常见的失败，必须说清"谁占着 + 怎么解"
+            if (err == "service_conflict" || err == "invalid_camera" || err == "not_ready") {
+                out = zh + "未就绪。" + note;
+                return true;
+            }
             if (err == "camera_busy") {
                 std::string by = extract_json_field(obs, "held_by");
                 std::string dev = extract_json_field(obs, "camera");
@@ -2916,7 +2779,7 @@ bool try_fast_path(const std::string& q, std::string& out) {
                           "（约需 70 秒就绪）。";
                 else if (obs.find("\"already\": true") != std::string::npos)
                     out = zh + "已经在运行了。";
-                else if (active == "active")
+                else if (active == "active" && extract_json_field(obs, "success") == "true")
                     out = zh + pick_variant({"已启动。", "开好了。", "已经打开了。"}, seed);
                 else
                     out = zh + "启动失败，请稍后再试。";
@@ -2945,15 +2808,8 @@ bool try_fast_path(const std::string& q, std::string& out) {
     }
 
     // ---- 2. LED 控制（写在"灯状态"之前，否则"关灯"会被状态分支吃掉）----
-    if (q.find("灯") != std::string::npos &&
-        has_any(q, {"关掉", "关闭", "打开", "改成", "切换", "设为", "设成",
-                    "心跳", "报警", "常亮", "熄灭", "灭"})) {
-        std::string mode;
-        if (has_any(q, {"关", "灭"}))                       mode = "off";
-        else if (has_any(q, {"报警", "急闪"}))               mode = "alarm";
-        else if (has_any(q, {"常亮", "打开"}))               mode = "on";
-        else if (q.find("心跳") != std::string::npos)        mode = "heartbeat";
-
+    {
+        const std::string mode = gimbal_intent::led_mode(q);
         if (!mode.empty()) {
             std::string obs = tool_control_led(mode);
             out = (extract_json_field(obs, "success") == "true")
@@ -2979,16 +2835,21 @@ bool try_fast_path(const std::string& q, std::string& out) {
     if (has_any(q, {"温度", "多少度", "热不热", "多热"})) {
         std::string soc = extract_json_field(tool_get_system_health(), "soc_temp_c");
         if (!soc.empty()) {
-            out = pick_variant({"SOC 温度 ", "当前温度 ", "板子温度 "}, seed) + soc + " 度，正常。";
+            out = pick_variant({"SOC 温度 ", "当前温度 ", "板子温度 "}, seed) + soc + " 度。";
             return true;
         }
     }
 
     // ---- 5. 告警 / 巡检 ----
     if (has_any(q, {"告警", "报警", "安全吗", "有没有人", "有人吗"})) {
-        std::string running = extract_json_field(tool_get_patrol_status(), "running");
-        out = (running == "true") ? "巡检守护在运行，当前没有告警。"
-                                  : "巡检守护没在运行，不会自动报警。";
+        const auto patrol = tool_get_patrol_status();
+        const auto state = extract_json_field(patrol, "last_state");
+        if (extract_json_field(patrol, "running") != "true")
+            out = "没有有效的巡检快照，无法确认当前告警。";
+        else if (state == "THERMAL_ALERT") out = "巡检守护当前有温度告警。";
+        else if (state == "PERSON_ALERT") out = "巡检守护当前有人员告警。";
+        else if (state == "NORMAL") out = "巡检守护在运行，当前没有告警。";
+        else out = "巡检状态未知，无法判断有无告警。";
         return true;
     }
 
@@ -3113,7 +2974,7 @@ void run_agent_turn(LLMHandle handle, RKLLMInferParam& infer, const std::string&
     while (max_steps-- > 0) {
         std::string observation_json;
         std::string this_tools_sig;  // 本轮的写操作签名(空 = 本轮只读)
-        if (dispatch_all_tool_calls(g_step_output, observation_json, &this_tools_sig)) {
+        if (dispatch_all_tool_calls(user_query, g_step_output, observation_json, &this_tools_sig)) {
             // ① 连续两轮写同一个东西 → 在原地打转
             if (!this_tools_sig.empty() && this_tools_sig == last_tools_sig) {
                 stall_rounds++;
