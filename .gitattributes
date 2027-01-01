@@ -5,10 +5,10 @@
 #    GitHub 按「各语言代码字节数占比」判定仓库主语言。
 #    本仓库包含三条技术线：
 #
-#      ① 视觉推理（C++/Python，bev/ convert/ deploy/ lab/ pipeline/ …）
+#      ① 视觉推理（C++/Python，edgevision/ models/convert/ …）
 #         核心是 C++ 的 MPP 硬解 + NPU 推理 + DFL-Free 后处理
-#      ② 嵌入式云台（C 固件 + C++ 控制，esp32_gimbal/）
-#         核心是 main/gimbal_main.c 和 host/w4_edgevision_gimbal_preview.cpp
+#      ② 嵌入式云台（C 固件 + C++ 控制，edgeagent/gimbal/）
+#         核心是 edgeagent/firmware/main/gimbal_main.c 和 host/w4_edgevision_gimbal_preview.cpp
 #      ③ 立体视觉（C++，stereo3d/）
 #
 #    但根目录下有大量 **Python 运维/验证/一次性脚本**，字节数会盖过 C++，
@@ -32,8 +32,8 @@
 
 # ── 一次性/辅助 Python 脚本：不计入语言统计 ─────────────────────────
 #   这些是排查问题时写的验证、诊断、临时补丁脚本，不是产品主体代码。
-esp32_gimbal/host/*.py           linguist-vendored
-esp32_gimbal/*.py                linguist-vendored
+edgeagent/gimbal/host/*.py           linguist-vendored
+edgeagent/gimbal/*.py                linguist-vendored
 scripts/*.py                     linguist-vendored
 
 # ── Shell / PowerShell 运维脚本 ─────────────────────────────────────
@@ -47,7 +47,7 @@ docs/*                           linguist-documentation
 # ── 数据 / 输出目录（不该进统计）───────────────────────────────────
 data/**                          linguist-vendored
 outputs/**                       linguist-vendored
-demo/**                          linguist-vendored
+examples/python/demo/**                          linguist-vendored
 
 # ── 行尾统一（这个仓库踩过 CRLF 误判的坑，见 scripts/sync-all.sh）──────
 *.c       text eol=lf
@@ -65,7 +65,7 @@ demo/**                          linguist-vendored
 #   systemd 对 unit 文件的 CRLF **不报错、只是解析异常**（键值可能带上
 #   回车），表现为"配置看着对但不生效"，极难排查。
 #
-#   已复现过一次同类问题：25 个 lab/scripts/*.sh 因历史 CRLF 在板上直接
+#   已复现过一次同类问题：25 个 scripts/debug/*.sh 因历史 CRLF 在板上直接
 #   `bash: syntax error: unexpected end of file from 'if' command`，
 #   错误信息还指向"缺 fi"，把人往错方向带（OPEN_ISSUES #17）。
 #   unit 文件比脚本更隐蔽 —— 脚本至少会报错，unit 可能静默不生效。

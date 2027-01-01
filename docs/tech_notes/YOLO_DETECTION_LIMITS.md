@@ -103,7 +103,7 @@ COCO128（模型训练集的子集）941 个标注框，折算到 **640 输入**
 
 ### ② 具体怎么做（如果真要做）
 
-模型导出时改 `imgsz=960`，重新转 RKNN（`convert/export_dflfree_onnx.py` 里有 imgsz 参数），
+模型导出时改 `imgsz=960`，重新转 RKNN（`models/convert/export_dflfree_onnx.py` 里有 imgsz 参数），
 然后 `--img-size 960` 跑。**必须先测**：NPU 耗时、帧率、内存是否够
 （IOMMU 只有 4 GiB，模型变大要重新算）。
 
@@ -162,7 +162,7 @@ EOF
 
 ### ① 分类分支在导出时一个节点都没动
 
-[`convert/export_dflfree_onnx.py`](../../convert/export_dflfree_onnx.py) 的
+[`models/convert/export_dflfree_onnx.py`](../../models/convert/export_dflfree_onnx.py) 的
 `extract_subgraph` 只裁剪**两个输出点**：
 
 ```
@@ -172,7 +172,7 @@ cls_out = model.22 下的 Sigmoid 输出    (1,80,8400)  ← 原样保留
 
 两者之间的卷积主干（backbone + neck + head 卷积）**完整保留**。
 
-C++ 解码器 [`postprocess_dfl_free.cpp`](../../deploy/cpp/src/postprocess_dfl_free.cpp)
+C++ 解码器 [`postprocess_dfl_free.cpp`](../../edgevision/inference/postprocess_dfl_free.cpp)
 的类别逻辑就是逐 anchor 取 80 维里的最大值：
 
 ```cpp
@@ -830,7 +830,7 @@ bottle 只有 13 px，是真小目标 —— 但它的召回更好。
 | 1. 拍 200~300 张自己的场景 | 0.5 天 | 宿舍/实验室，含杯子/手机/瓶子 |
 | 2. 标注 | 0.5 天 | labelImg / Roboflow |
 | 3. yolov8n 微调 | 2~3 小时 | x86 + GPU，或 CPU 慢跑 |
-| 4. 导 DFL-Free ONNX + 转 RKNN | 30 分钟 | 复用 `convert/export_dflfree_onnx.py` |
+| 4. 导 DFL-Free ONNX + 转 RKNN | 30 分钟 | 复用 `models/convert/export_dflfree_onnx.py` |
 | **合计** | **约 1.5 天** | |
 
 **预期**：cup 召回 25% → 60~80%（参考 COCO 官方 cup AP@0.5 ≈ 0.50，

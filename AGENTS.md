@@ -10,7 +10,7 @@
 >
 > **为什么改成这样（2026-11-02）**：本文件以前是一份 6.3 KB 的"精简副本"，
 > 试图把总纲浓缩下来。结果是**它自己会过期而没人发现**——例如它曾写着
-> "5 个硬件工具"，而 `lab/agent/rkllm_embodied_agent.cpp` 里实际有 **7 个**
+> "5 个硬件工具"，而 `edgeagent/agent/rkllm_embodied_agent.cpp` 里实际已有 **10 个**
 > （多出 `get_patrol_status` 和 `control_service`）。同一份信息存两处，
 > 迟早有一处是错的。现在只留指路，不再复述。
 
@@ -36,31 +36,25 @@
 | 2 | `docs/CURRENT_STATUS.md` | **现在能干什么** + 下一步 |
 | 3 | `docs/BENCHMARKS.md` | 所有数字的口径与复现命令（**引用数字只认这份**） |
 | 4 | `docs/ARCHITECTURE.md` | 三条技术线怎么串、端口进程表、资源争用 |
-| 5 | `lab/README.md` | 项目主线源码在哪（不是"练习目录"） |
+| 5 | `PROJECT_STRUCTURE.md` | 两条主线、路径迁移和部署入口 |
 
 ---
 
 ## 三、目录速查
 
-| 目录 | 放什么 | 关键提醒 |
-| :--- | :--- | :--- |
-| `deploy/cpp/` | 视觉引擎 CMake 工程（6 个 target） | **不含 9000 网关** |
-| `lab/` | 项目主线源码，**按职责分 8 个子目录**，顶层只有 README | 见下方各子目录 |
-| `lab/agent/` | Agent 主体、巡检守护、8088 控制面（3 源 + 3 诊断） | 项目主线 |
-| `lab/voice/` | 语音网关、TTS 常驻、启停脚本 | 项目主线 |
-| `lab/vision/` | **9000 网关**、8080 预览 | 9000 网关是脊柱，**不在 deploy/cpp 里** |
-| `lab/tests/` | 回归/探索/声学自检/客户端（13 个） | 改完代码必须跑前 4 个 |
-| `lab/services/` | **9 个 systemd unit**（+ 5 个 `/etc/default` 环境文件） | 装到 `/etc/systemd/system/` 与 `/etc/default/` |
-| `lab/build/` | 6 个编译与上线脚本 | `deploy.sh` 只覆盖 Agent 与语音网关 |
-| `lab/drafts/` | 31 个历史草稿 | **不要改**，结论已在 `docs/` |
-| `lab/tools/` | 攻坚工具/探针源码（25 个 .cpp + 25 个 .sh） | 从板端抢救回来，含 RGA **失败**尝试 |
-| `lab/scripts/` | 26 个调试脚本 + `board_root/` 15 个 | 价值低，记录排查过程 |
-| `learn/` | **第 1~4 周学习线代码（26 个）** | 与 `docs/LEARNING_PLAN_4WEEKS.md` 对应 |
-| `esp32_gimbal/` | ESP-IDF 云台工程 + 8 个 host 脚本 | 独立工程，消费 9000 的 248B 帧 |
-| `stereo3d/` | 双目 3D（自带 CMake） | 与主仓零代码依赖，**只抢摄像头** |
-| `tools/` | 根 `_tools/` 的脱敏镜像 | 用前设 `BOARD_IP` / `BOARD_PASSWORD` |
-| `docs/workspace/` | 根目录 4 份文档镜像 | 只读备份，改正本 |
-| `gateway/ bev/ pipeline/ track/` | 早期 Python 原型（2026-09） | 四者互相 import，已不是主线 |
+| 目录 | 职责 |
+| --- | --- |
+| `edgevision/` | CMake、inference、media、pipeline、tracking、gateway、benchmark、tests。9000 在 `edgevision/gateway/` |
+| `edgeagent/` | agent、voice、patrol、gimbal/host、firmware、tests。ESP-IDF 构建入口在 `firmware/` |
+| `common/` | 广播和 LED 控制公共头 |
+| `services/` | 9 个 systemd unit 及默认配置，板端安装路径保持不变 |
+| `scripts/build/` | 构建、上线。`deploy.sh` 仅覆盖 Agent 和语音网关 |
+| `models/`、`examples/` | 模型工具、Linux 学习和 Python 原型 |
+| `lab/drafts/` | 历史草稿，请勿改动 |
+| `stereo3d/` | 独立 CMake 工程，共用摄像头 |
+| `tools/`、`docs/workspace/` | 工作区脱敏镜像，改正本后再同步 |
+
+改代码后在板端按 `edgeagent/README.md` 跑 `regress.py`、`explore.py`、`loop_check.sh` 和 `test_e2e.sh`。视觉实机检查见 `edgevision/README.md`。目录对照见 `PROJECT_STRUCTURE.md`。
 
 ---
 

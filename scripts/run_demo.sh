@@ -3,6 +3,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+export PYTHONPATH="$PROJECT_ROOT/examples/python${PYTHONPATH:+:$PYTHONPATH}"
 
 echo "=================================================================="
 echo "rk3588-edge-ai: Running End-to-End Multi-Threaded Demo"
@@ -17,11 +18,11 @@ fi
 # Ensure ONNX model exists
 if [ ! -f "data/models/yolov8n.onnx" ]; then
     echo "[*] ONNX model not found, exporting now..."
-    .venv/bin/python convert/export_onnx.py
+    .venv/bin/python models/convert/export_onnx.py
 fi
 
 # Run Demo Pipeline
-.venv/bin/python pipeline/demo_pipeline.py \
+.venv/bin/python examples/python/pipeline/demo_pipeline.py \
     --video data/videos/test_surveillance.mp4 \
     --backend onnx \
     --model data/models/yolov8n.onnx \

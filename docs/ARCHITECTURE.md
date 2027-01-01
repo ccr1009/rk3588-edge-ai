@@ -7,6 +7,10 @@
 
 ---
 
+## 两个项目的接口
+
+[EdgeVision](../edgevision/README.md) 提供推理、视频看板和 TCP 检测结果。[EdgeAgent](../edgeagent/README.md) 包含语音、Agent、巡检、云台和固件。两者共享 [广播与 LED 控制组件](../common/)，对应 [systemd 配置](../services/README.md)。下图按运行时功能展开。设备路径以实际配置为准，历史声卡编号仅供参考。
+
 ## 一句话
 
 在 RK3588（3 核 NPU 6 TOPS / 4×A76 + 4×A55 / 8 GB）上，把「**视觉检测 → LLM 决策 → 硬件动作 → 语音播报**」串成一个**纯端侧、无云端**的具身智能体。
@@ -68,7 +72,7 @@
 |---|---|
 | 模型 | Qwen3.5-2B W8A8，`rkllm-runtime 1.3.1`，占 3 核 NPU 中全部 3 核 + 2.0 GB IOMMU |
 | 循环 | ReAct 式：思考 → 选工具 → 执行 → 回填观测 → 再思考，最多 5 轮 |
-| 工具 | **9 个**：温度/NPU 负载、LED 状态、LED 控制、视觉遥测、巡检事件、巡检运行态、服务启停、**云台状态**、**云台控制**（详见 [`tech_notes/AGENT_TOOLS.md`](tech_notes/AGENT_TOOLS.md)） |
+| 工具 | **10 个**：画面目标查询、温度/NPU 负载、LED 状态、LED 控制、视觉遥测、巡检事件、巡检运行态、服务启停、**云台状态**、**云台控制**（详见 [`tech_notes/AGENT_TOOLS.md`](tech_notes/AGENT_TOOLS.md)） |
 | 关键约束 | 工具返回**只给事实不给结论**；阈值等运行态必须外化成可查询快照 |
 | 实测 | 首轮预热后 **1 s**、后续每轮 **9~10 s**；工具轮数从 5 降到 1（prompt 分层约束） |
 | 专题 | `tech_notes/AGENT_MULTISTEP_DEMO.md`、`tech_notes/PATROL_DAEMON_DESIGN.md` |
