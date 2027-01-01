@@ -2,7 +2,7 @@
 # ============================================================================
 #  sync-all.sh —— 一条命令把本地改动同步到三个 GitHub 仓库
 #
-#  背景：本地是一个 git 仓库（含 stereo3d/ 与 esp32_gimbal/ 两个子目录），
+#  背景：本地是一个 git 仓库（含 stereo3d/ 与 edgeagent/{gimbal,firmware}/ 两个子目录），
 #        但 GitHub 上拆成了三个独立仓库。本脚本负责把子目录推到各自的仓库。
 #
 #  用法：
@@ -13,7 +13,7 @@
 #    bash scripts/sync-all.sh --only stereo3d    # 只推 stereo3d
 #
 #  设计原则：
-#    ① 主仓库是唯一真相源 —— stereo3d/ 和 esp32_gimbal/ 目录才是权威副本，
+#    ① 主仓库是唯一真相源 —— stereo3d/ 和 edgeagent/{gimbal,firmware}/ 目录才是权威副本，
 #       独立仓库是它的镜像。改代码永远改主仓库，不要直接改独立仓库。
 #    ② 推送前先做内容一致性检查，不一致时给出明确提示而不是硬推。
 #    ③ 任何一步失败就停下，不继续做后续操作（避免"部分成功"的混乱状态）。
@@ -105,7 +105,7 @@ real_changes() {
 
 HAS_CHANGES=0
 if [ -n "$($GIT status --porcelain)" ]; then
-    if real_changes; then
+    if [ "$DRY_RUN" = 1 ] || real_changes; then
         HAS_CHANGES=1
     else
         # 只有换行符差异：刷新索引，不产生 commit
@@ -228,6 +228,52 @@ sync_subtree() {
     return 1
 }
 
+# 只组合两个明确的目录，不把 Agent、语音或测试目录带入云台镜像。
+# firmware/.gitignore 是拆分时复制的构建规则，镜像根已有完整 .gitignore。
+gimbal_tree() {
+    local rev=$1
+    if $GIT cat-file -e "$rev:esp32_gimbal" 2>/dev/null; then
+        $GIT rev-parse "$rev:esp32_gimbal"
+        return
+    fi
+    $GIT cat-file -e "$rev:edgeagent/gimbal/host" || return 1
+    $GIT cat-file -e "$rev:edgeagent/firmware/main" || return 1
+    {
+        $GIT ls-tree "$rev:edgeagent/gimbal"
+        $GIT ls-tree "$rev:edgeagent/firmware" | grep -v $'\t.gitignore$'
+    } | $GIT mktree
+}
+
+sync_gimbal() {
+    local tree old parent rev known=0 commit
+    tree=$(gimbal_tree main) || return 1
+    if [ "$DRY_RUN" = 0 ]; then
+        $GIT fetch gimbal || return 1
+    fi
+    parent=$($GIT rev-parse --verify refs/remotes/gimbal/main) || return 1
+    old=$($GIT rev-parse "$parent^{tree}") || return 1
+    if [ "$tree" = "$old" ]; then
+        echo "  云台镜像内容相同，跳过"
+        return 0
+    fi
+    # 只有远端内容与主仓某个历史版本匹配时才允许快进。独立改动须人工核对。
+    while read -r rev; do
+        if [ "$(gimbal_tree "$rev")" = "$old" ]; then known=1; break; fi
+    done < <($GIT log --format=%H main -- esp32_gimbal edgeagent/gimbal edgeagent/firmware)
+    if [ "$known" != 1 ]; then
+        echo "  云台镜像有未核对的独立改动，已停止同步"
+        return 1
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "  [dry-run] gimbal/main $old -> $tree"
+        return 0
+    fi
+    commit=$($GIT commit-tree "$tree" -p "$parent" -m "Sync gimbal from $($GIT rev-parse --short main)") || return 1
+    $GIT push gimbal "$commit:refs/heads/main" || return 1
+    $GIT fetch gimbal || return 1
+    [ "$($GIT rev-parse refs/remotes/gimbal/main^{tree})" = "$tree" ]
+}
+
 case " $REPOS " in
 *" stereo3d "*)
     sync_subtree stereo3d stereo3d main "② stereo3d-rk3588" || exit 1
@@ -236,7 +282,8 @@ esac
 
 case " $REPOS " in
 *" gimbal "*)
-    sync_subtree esp32_gimbal gimbal main "③ esp32-gimbal-rk3588" || exit 1
+    # 固件与主机工具分开维护，镜像仍按原来的 ESP-IDF 根目录发布。
+    sync_gimbal || exit 1
     ;;
 esac
 

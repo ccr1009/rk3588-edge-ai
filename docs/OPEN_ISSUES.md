@@ -35,10 +35,12 @@
 | 12 | **语音测量不可归因**：回路不通时 bench/e2e 仍然产出具体数字（0/10 + 10 条幻觉文本），看起来像识别率差 | A | **高** | ✅ 已关（10-31） | `/root/loop_check.sh` 播已知音频+录音+算能量台阶，<8 dB 即判回路不通并退出；已接入 `bench_voice.sh` / `test_e2e.sh` 开头。验证：耳机插着时正确报错退出，退码 1 |
 | 13 | **唤醒词"小瑞"容错不够**：回路连通下实测严格命中 **80%（8/10）**，两次失败是「角瑞」「巧瑞」——**首字错、尾字"瑞"全对**。这是稳定的误识模式 | B | 中 | **不做（10-31 决定）** | 曾计划改判据为"短文本+含瑞/锐/睿/蕊"以覆盖 X瑞 族，**用户决定保持现状**。80% 对演示够用，放宽判据会抬高环境噪声误唤醒风险，收益不抵。见"已知边界" |
 | 14 | **公开仓库曾重新泄漏板子 IP 与 root 密码**（2026-11-19 发现）：`docs/workspace/AGENTS.md` 第 102 行原文可读，由提交 `0c9f6db` 推上 `origin/main`。而该文件自己的第 282 行还写着「已推送的 origin/main 经查本就不含，实际暴露面为零」——**这句当时对、后来不成立** | A | **高** | ✅ **已关闭（2026-11-20）** | 6 文件 13 处全部改为 `<board-ip>` / 见本地私密记录；补 `scripts/check_secrets.sh`（8 条规则，已做反向测试）并接进 `check_repo.sh`。**11-20 补完剩余两步**：①**已改板子 root 口令**（`/etc/shadow` 第 3 字段 19577→20777，即 2023-08-08→2026-11-20），新口令用 paramiko 独立登录验证通过、旧口令失效 —— 这是唯一能让历史里那份密码失效的操作；②**已 `git push origin main`**（`960fb5f..dbe6b50`），回读 `origin/main` 的四个曾泄露文件，按 `scripts/check_secrets.sh` 的 8 条规则复扫命中数均为 **0**。⚠️ 历史仍含明文（26 个提交），故**安全性依赖"口令已换"而非"历史已清"**：私网 IP 公网不可路由，旧口令失效即无利用价值。若要把仓库长期挂出去，再考虑 `git filter-branch`。 |
-| 15 | **`edgevision.service` 长期缺失**：`control_service` 的 `kServices[]` 把 `gateway` 映射到 `edgevision`，但 `lab/services/` 里没有这个 unit，全仓、全历史、工作区都搜不到。后果：别人 clone 下来装不全系统，`control_service(gateway,start)` 直接失败 | A | 中 | ✅ **已关闭（2026-11-20 板端实测）** | 11-19 重建后遗留「未经板端回读」，11-20 板子在手，**回读发现板端比仓库还旧**：板端是 `ExecStart=.../dev/video81` 写死 + `Restart=always` + 一个 `cam2.conf` drop-in 覆盖摄像头，正是"同一件事存两处"的形态。**决策：以仓库新版为准装机**（不是以板端为准）——`/etc/default/edgevision` 的 `$GATEWAY_CAM` 单一真源，`Restart=on-failure` + `StartLimit` 防止坏摄像头把 journal 刷爆；顺手把 `StartLimitIntervalSec/Burst` 从 `[Service]` 挪到 `[Unit]`（systemd 247 的正确归属段，否则 journal 刷 `Unknown key name` 警告）。**实测**：install + daemon-reload + restart → `active`、`NRestarts=0`、9000 监听、日志 `[CamThread] 正在打开摄像头: /dev/video83`（证明 `$GATEWAY_CAM` 展开正确）、`[NPU Core #0] 16.7~22.6 ms \| 检出 1 目标`（真 NPU）、**journal 零 warning**。旧 unit 与 drop-in 备份在 `/root/edgevision.service.bak_20261120`、`/root/edgevision-cam2.conf.bak_20261120`。 |
-| 16 | **`scripts/run_all_tests.sh` 测的是已废弃代码**：号称 7 项全量自测，实际全打 2026-09 的 Python 原型（`track/` `tests/` `convert/` `simulate/`），而主线 `lab/agent`、`lab/vision`、`lab/voice` **零覆盖**。`docs/README.md` 还称它是"一键全系统自测套件" | A | 中 | ❌ **11-19 撤回，未修** | 曾改写成分发器（默认 PC 侧体检 + `--board` 板端回归），但 700 行脚本对"已转入面试准备、代码不再演进"的项目偏重，**已 revert**。当前状况：该脚本仍测早期原型。**替代方案**：改完主线代码直接跑 `bash scripts/check_repo.sh`（凭据/语法/口径，几十秒）+ 板端 `python3 /root/regress.py`。真要重写这个入口时，参照 #18 的教训——别在无法验证时做大改 |
-| 17 | **25 个 `lab/scripts/*.sh` 是 CRLF 行尾，在板上根本跑不起来**：`fi\r` 不是合法关键字，bash 报 `syntax error: unexpected end of file from 'if' command` —— 错误信息指向"缺 fi"，会把人往错方向查。`.gitattributes` 早就写了 `*.sh text eol=lf`，但这些是历史入库、工作区从未重新 checkout | A | 低 | ✅ 已关（11-19） | 统一转 LF（只改行尾，不碰任何其他字节）。校验：`bash -n` 全部 159 个 .sh 通过，工作区 CRLF 计数 0 |
+| 15 | **`edgevision.service` 长期缺失**：`control_service` 的 `kServices[]` 把 `gateway` 映射到 `edgevision`，但 `services/` 里没有这个 unit，全仓、全历史、工作区都搜不到。后果：别人 clone 下来装不全系统，`control_service(gateway,start)` 直接失败 | A | 中 | ✅ **已关闭（2026-11-20 板端实测）** | 11-19 重建后遗留「未经板端回读」，11-20 板子在手，**回读发现板端比仓库还旧**：板端是 `ExecStart=.../dev/video81` 写死 + `Restart=always` + 一个 `cam2.conf` drop-in 覆盖摄像头，正是"同一件事存两处"的形态。**决策：以仓库新版为准装机**（不是以板端为准）——`/etc/default/edgevision` 的 `$GATEWAY_CAM` 单一真源，`Restart=on-failure` + `StartLimit` 防止坏摄像头把 journal 刷爆；顺手把 `StartLimitIntervalSec/Burst` 从 `[Service]` 挪到 `[Unit]`（systemd 247 的正确归属段，否则 journal 刷 `Unknown key name` 警告）。**实测**：install + daemon-reload + restart → `active`、`NRestarts=0`、9000 监听、日志 `[CamThread] 正在打开摄像头: /dev/video83`（证明 `$GATEWAY_CAM` 展开正确）、`[NPU Core #0] 16.7~22.6 ms \| 检出 1 目标`（真 NPU）、**journal 零 warning**。旧 unit 与 drop-in 备份在 `/root/edgevision.service.bak_20261120`、`/root/edgevision-cam2.conf.bak_20261120`。 |
+| 16 | **`scripts/run_all_tests.sh` 测的是已废弃代码**：号称 7 项全量自测，实际全打 2026-09 的 Python 原型（`track/` `tests/` `models/convert/` `models/simulate/`），而主线 `edgeagent/agent`、`edgevision/gateway`、`edgeagent/voice` **零覆盖**。`docs/README.md` 还称它是"一键全系统自测套件" | A | 中 | ❌ **11-19 撤回，未修** | 曾改写成分发器（默认 PC 侧体检 + `--board` 板端回归），但 700 行脚本对"已转入面试准备、代码不再演进"的项目偏重，**已 revert**。当前状况：该脚本仍测早期原型。**替代方案**：改完主线代码直接跑 `bash scripts/check_repo.sh`（凭据/语法/口径，几十秒）+ 板端 `python3 /root/regress.py`。真要重写这个入口时，参照 #18 的教训——别在无法验证时做大改 |
+| 17 | **25 个 `scripts/debug/*.sh` 是 CRLF 行尾，在板上根本跑不起来**：`fi\r` 不是合法关键字，bash 报 `syntax error: unexpected end of file from 'if' command` —— 错误信息指向"缺 fi"，会把人往错方向查。`.gitattributes` 早就写了 `*.sh text eol=lf`，但这些是历史入库、工作区从未重新 checkout | A | 低 | ✅ 已关（11-19） | 统一转 LF（只改行尾，不碰任何其他字节）。校验：`bash -n` 全部 159 个 .sh 通过，工作区 CRLF 计数 0 |
 | 18 | **248B 帧协议在 5 个 C++ 文件里各有副本**（发送端 1 + 消费端 4）：`FrameResult` 定义重复，改一处忘另一处不会报错，只会**解析出偏移错位的框**——画面看着像那么回事，框却贴在错位置。这是「假数据看起来像真的」的潜伏形态 | A | **低**（当前不演进协议） | ❌ **11-19 重构后主动撤回** | 曾抽出 `lab/include/edgevision_protocol.h` + `static_assert` 编译期断言，改了 5 个主线 `.cpp` + 5 个构建脚本。**撤回原因：PC 无 C++ 编译器、板子不可达 → 改完一行都没编译过**，无法验证；且项目已转面试准备、不再改协议 → 风险暴露窗口本就关闭。**将来真要改协议时**：①先在板上把五个端一起编译通过再动手 ②抽公共头文件的方案本身是可行的 ③别在无法编译验证时做这种改动。当前保底：`check_repo.sh` 用 Python 独立复算 BBox=24/Header=8/整帧=248，能证明口径没算错 |
+| 19 | **8090 的 RGA 路径改变模型输入**。同一高速片 MPP/RGA 比 OpenCV/CPU 多出 11 段同号空档，详见 [BENCHMARKS §2.27](BENCHMARKS.md) | C | 中 | 仅实验开关 | 区分颜色转换、缩放与插值差异，在有标注的车辆片上评估。现用 MPP + center，非奇数倍缩小时用 CPU 预处理。 |
+| 20 | **RKNN DMA 模式长期内存与并发负载未验证**。RSS 未必覆盖设备分配，三上下文吞吐仅为离线结果。见 [§2.28](BENCHMARKS.md) | C | 中 | 已有隔离短测 | 延长收流并结合 DMA-BUF、RSS 和驱动内存采样。经授权安排与 9000 等服务的争用测试，再决定是否切换默认。 |
 
 ---
 
@@ -48,9 +50,9 @@
 | :--- | :--- | :--- | :--- |
 | `scripts/check_repo.sh`（8 项，**无需板子**） | 每次改动后的最低成本体检 | 凭据泄漏、248B 协议漂移、.py/.sh 语法、unit 缺失、文档口径、构建产物误提交 | 任何运行期行为 |
 | `scripts/check_secrets.sh`（8 条规则） | 防止密码再次被推送 | 板子密码明文、RFC1918 私网 IP、引号内 password 字面量 | 已经推上去的历史（需 `--all`） |
-| `lab/tests/regress.py`（20 条） | 守护**已知**行为 | 改动引入的回归；用期望词 + **禁止词**双向断言 | 没想到的场景 |
-| `lab/tests/explore.py`（15 项+3 副作用） | 撞**未知**边界 | 注入、状态矛盾、越权、编造、崩溃、资源泄漏 | 需要人判断的质量问题 |
-| `lab/tests/test_e2e.sh` + 声学回路 | 语音全链路自测 | 唤醒→识别→回答→播报的端到端时延与自激 | 音质、真实环境噪声、远场 |
+| `edgeagent/tests/regress.py`（20 条） | 守护**已知**行为 | 改动引入的回归；用期望词 + **禁止词**双向断言 | 没想到的场景 |
+| `edgeagent/tests/explore.py`（15 项+3 副作用） | 撞**未知**边界 | 注入、状态矛盾、越权、编造、崩溃、资源泄漏 | 需要人判断的质量问题 |
+| `edgeagent/tests/test_e2e.sh` + 声学回路 | 语音全链路自测 | 唤醒→识别→回答→播报的端到端时延与自激 | 音质、真实环境噪声、远场 |
 
 > **2026-11-19 补充的原则**：`scripts/run_all_tests.sh` 现在是分发器。
 > 不加参数只跑 PC 侧（**任何改动后都该跑，30 秒**），`--board` 才碰硬件。
@@ -84,5 +86,5 @@
 3. **加用例优先于改代码**：先让问题变成红灯，再修成绿灯——否则你不知道自己有没有修好。
 4. **A 类修完就关**，B 类转成代码 guard 后关，C 类移进"已知边界"。
 
-> 回归用例：`lab/tests/regress.py`（板上 `/root/regress.py`），20 条，约 2 分钟出结果。
+> 回归用例：`edgeagent/tests/regress.py`（板上 `/root/regress.py`），20 条，约 2 分钟出结果。
 > 断言里同时有**期望词**和**禁止词**——禁止词专门守"曾经修好过的坑"（例如绝不能再出现 localhost）。

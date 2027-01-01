@@ -8,20 +8,20 @@ __pycache__/
 *.avi
 # 例外：docs/images/ 里的演示视频是正式素材，必须提交
 #   （2.3 MB / 16 秒，实拍云台追踪过程，README 首页引用）
-!esp32_gimbal/docs/images/tracking_demo.mp4
+!edgeagent/gimbal/docs/images/tracking_demo.mp4
 data/
 outputs/
 build/
 # ⚠️ 2026-11-19 修正：上面的裸 `build/` 本意是忽略**编译产物目录**，
-#   但它按目录名匹配，把 lab/build/（存放编译与上线脚本的源码目录）也误伤了。
+#   但它按目录名匹配，把 scripts/build/（存放编译与上线脚本的源码目录）也误伤了。
 #   症状：该目录下**已在库里的** 6 个 .sh 照常可改，但**新加的脚本 git add 不进去**
 #   （报 "The following paths are ignored by one of your .gitignore files"）。
 #
 #   只放行该目录下的**脚本与说明**，编译产物（无扩展名的二进制等）仍按原意忽略。
-!/lab/build/
-!/lab/build/*.sh
-!/lab/build/*.md
-deploy/cpp/build/
+!/scripts/build/
+!/scripts/build/*.sh
+!/scripts/build/*.md
+/edgevision/build_*/
 *.whl
 .DS_Store
 
@@ -43,12 +43,12 @@ docs/.workbuddy/
 
 # ---- 一次性调试产物：不进仓库 ----
 # MPP 硬编攻坚期的 11 轮探针（结论已固化进 bench/mpp_jpeg_encoder_evidence.md）
-deploy/cpp/bench/probe*_jpeg_enc.cpp
-deploy/cpp/bench/_run_probe*.sh
-deploy/cpp/bench/_final_check.sh
-deploy/cpp/bench/_verify_hard_jpeg.sh
-deploy/cpp/bench/_run_bench_jpeg_encoder.sh
-# 端侧 Agent P0 修复期的一次性脚本（结论已固化进 lab/docs/p0_smoke_evidence.md）
+edgevision/benchmark/probe*_jpeg_enc.cpp
+edgevision/benchmark/_run_probe*.sh
+edgevision/benchmark/_final_check.sh
+edgevision/benchmark/_verify_hard_jpeg.sh
+edgevision/benchmark/_run_bench_jpeg_encoder.sh
+# 端侧 Agent P0 修复期的一次性脚本（结论已固化进 docs/evidence/p0_smoke_evidence.md）
 # 2026-11-02 目录重整：这些文件从 lab/ 顶层移到 lab/drafts/，规则同步更新。
 # 它们本来就在忽略名单里，移动后仍应保持忽略（不进公开仓库）。
 lab/drafts/_p0_*.sh
@@ -77,8 +77,10 @@ deliverables/
 # 会话临时目录（诊断脚本、临时快照）
 .tmp_resume/
 # 云台工程的临时截图（调试时从板子回拉的，无代码价值）
-esp32_gimbal/_*.jpg
-esp32_gimbal/host/results_*.txt
+edgeagent/gimbal/_*.jpg
+edgeagent/gimbal/host/results_*.txt
+!edgeagent/gimbal/host/results_e2e.txt
+!edgeagent/gimbal/host/results_test_loopback.txt
 
 # 目录改名时的文件备份（2026-11-13）
 _rename_backup_*/
@@ -94,3 +96,6 @@ _scratch_stream/
 
 # 个人笔记（临时命令备忘，不进仓库）
 run.md
+# RK3588 本地构建输出
+/edgevision/build-*/
+/edgeagent/build-*/

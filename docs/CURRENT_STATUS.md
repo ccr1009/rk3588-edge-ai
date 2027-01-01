@@ -5,6 +5,16 @@
 ## 一句话
 RK3588 EVM3588-B 边缘AI校招项目 + Linux 应用层学习。
 
+## 2027-01-01 · 工作树按两个项目整理
+
+[EdgeVision](../edgevision/README.md) 集中视觉引擎、网关与跟踪实验，[EdgeAgent](../edgeagent/README.md) 集中 Agent、语音、巡检、云台及其固件。参见[旧路径对照](../PROJECT_STRUCTURE.md)。未提交的实验代码随源码迁移。未改变板端安装目录或 systemd 配置，以下历史部署状态仍对应原提交。本轮 SSH 连接超时，尚未进行板端原生编译与实机回归。
+
+## 2026-12-29 · main 已部署到 RK3588，保持原有开机设置
+
+板端从 `ab929e6` 导出源码，独立编译 8 个程序。C++ 测试 384/384、回归 34/34、探索和实机收流均通过，详见 [BENCHMARKS §2.30 补验](BENCHMARKS.md#230-网关设备控制与语音互斥回归2026-12-27临时验证)。已部署 8 个程序和配套配置，正式路径复测通过。按用户要求跳过语音验收，本轮未录音或播放，唤醒与播报未验证。9 个服务均保持 inactive / disabled，需要使用时按需启动。
+
+板端备份在 `/root/edgevision-backups/20261229-173825-ab929e6/`，包含旧文件、校验清单、回滚脚本和验收结果。回滚前停止相关服务和手动实例，核对清单后在板端执行 `python3 /root/edgevision-backups/20261229-173825-ab929e6/restore.py restore`。若安装文件已被修改，先核对差异。
+
 ## 2026-12-27 · 网关、Agent 和外设控制可靠性修复（板端隔离验证，未正式部署）
 
 - 9000 和云台共用多客户端广播。推理失败不发空检测，摄像头与监听异常会报告失败。8080、云台和摄像头看板支持稳定设备路径和正常停止。
@@ -12,7 +22,53 @@ RK3588 EVM3588-B 边缘AI校招项目 + Linux 应用层学习。
 - [实测见 BENCHMARKS §2.30](BENCHMARKS.md#230-网关设备控制与语音互斥回归2026-12-27临时验证)。回归 34/34，探索 15 项和 3 项副作用检查通过。板上正式程序保持原样，9 个服务恢复为 inactive / disabled。
 - 剩余验收：耳机检测为 on，回路 −2.2 dB，未达到 8 dB。拔下耳机并确认扬声器可用后，复测 `loop_check.sh` 和 `test_e2e.sh`。文本链路通过不能证明语音唤醒通过。
 
-> 最后一次更新:**2026-12-11 · 语音/路由层的一批实测缺陷 + 232 条判据测试**（详见下方「12-10/11」一节）：
+## 2026-12-14 · 8090 左侧车辆遮挡后续回原 ID（未部署）
+
+- 在高速片上，黑色轿车被灰色 2 号车遮住，旧版从 13 换成 22。现在 `--tracker byte` 只对有明确遮挡证据的轨迹保留最多 1.5 秒，在同一前车另一侧经两次高分确认、匹配唯一后恢复原 ID 和颜色。普通丢失仍为 500 ms。
+- 板端两版各跑 535 帧，修复后第 115 帧起重新显示 13 号。其他车辆编号、检测框、分数和匹配阶段不变。只验证了这一个真实遮挡案例，详见 [实测 §2.29](BENCHMARKS.md)。下方第四阶段的一致性数据均为此次修复前的历史基准。
+
+## 2026-12-14 · 8090 RKNN 内存与 INT8 后处理（实验分支，未部署）
+
+- 在下方 1080P MPP/center 组合后追加 `--npu-io dma --npu-core auto` 可复测当前单路低 CPU 配置。输入输出直接绑定 RKNN 分配的内存，未打通从解码器到显示的全链路零拷贝。普通 INT8 可选 `--npu-io int8`。省略两个参数仍用浮点输出、自动调度。
+- 同条件各三轮，float → dma 的引擎 P50 为 16.19 → 15.02 ms，读帧至发布 P95 为 44.525 → 43.362 ms，平均进程 CPU 为 0.837 → 0.801 核。两者都保持源限速 30 FPS。优化版 9,000 帧的检测与跟踪摘要和上阶段一致。
+- 多上下文只做离线吞吐对照，未将并发结果直接送入有先后顺序要求的跟踪器。详见 [实测 §2.28](BENCHMARKS.md) 和 [审查报告](tech_notes/CPP_NPU_PHASE4.md)。
+
+## 2026-12-14 · 8090 本地 H.264 硬解与预处理（实验分支，未部署）
+
+- 默认行为未变。编译打开 `DASHBOARD_MPP` 后，在 1080P 高速片上推荐 `--decoder mpp --preprocess center --pipeline async --tracker byte --width 1920 --height 1080 --quality 92`。center 是奇数整数倍缩小时的 CPU 中心采样，720P 画布请用 `--preprocess cpu`。
+- 同条件三轮中位数，保持约 30 FPS，进程平均 CPU 从 1.366 降到 0.836 核，读帧到发布 P95 从 47.43 降到 44.53 ms。模型输入与 OpenCV 基准逐像素对齐，270 帧实际收流对照上版，排除顶部动态 HUD 后像素一致。
+- `DASHBOARD_RGA` 可单独编译。MPP/RGA 的 CPU 负载更低，但同号空档从 6 段增到 17 段，暂不推荐作默认配置。没有人工标注，尚不能判断精度变化。未实现全链路零拷贝、RTSP 或多路并发验证。
+- 板内连续收流 30 分钟，54002 帧无跳号。发布端 54003 帧，202 次回绕，检测和跟踪摘要与第二阶段一致。第 5～10 分钟与最后 5 分钟 RSS 中位数增加 4.79 MiB。
+- [第三阶段技术报告和命令](tech_notes/CPP_MEDIA_PHASE3.md) · [实测与边界](BENCHMARKS.md) §2.27。
+
+## 2026-12-13 · 8090 两阶段车辆跟踪（本地实验，未部署）
+
+- 新增 `--tracker byte`，对 car 使用卡尔曼预测、匈牙利分配及低分续轨。低分只续已确认 ID，视频标签为 low，雷达同色，原 dets 保持高分。缺测不补画。默认仍为 serial、off，原 greedy 可用。
+- 同一高速片 267 帧，greedy / byte 的同号空档 50 / 6 段，仅缺一帧的空档 26 / 2 段。额外两段视频的空档数持平。没有人工 GT，尚不能推断真实换号率。1080P q92、异步、CPU 4–7，byte 三轮约 30 FPS，延迟 P95 中位 47.24 ms。板内半小时连续接收 54001 帧，回绕卡顿仍在。
+- [第二阶段审查报告](tech_notes/CPP_MOT_PHASE2.md) · [实测口径](BENCHMARKS.md) §2.26。保留实验开关，待交会和遮挡标注评估。
+
+## 2026-12-13 · 8090 异步流水线（本地分支，未部署）
+
+- 看板新增 `--pipeline async`。输入线程读帧和预处理，主线程运行 RKNN、greedy 跟踪与 BEV 绘制，输出线程编码 JPEG 并发布。两级队列各一个等待位，满时上游等待。默认 `--pipeline serial --tracker off`。不改变看板服务参数。
+- 1080P q92、greedy、CPU 4–7、同一段 30 FPS 高速视频，三轮吞吐中位数 22.88 → 30.00 FPS。读到发布 P95 为 44.15 → 46.97 ms。未绑核异步单轮 P95 达 78.53 ms，调度条件影响很大。
+- 板内连续收流 30 分钟，收到连续 54002 帧。回绕仍偶发卡顿。未测摄像头、外部网络、语音并发和跟踪精度。详见 [实测、复现和限制](BENCHMARKS.md) §2.25。
+
+## 2026-12-12 · 8090 视频与 BEV 已接入贪心跟踪（本地，未部署）
+
+- **画面防抖已复测**。greedy 让标签优先留在原位，平滑关联车辆的显示框。1080P 同片单帧标签位移 ≥25 px 的次数，主画面 110 → 4、雷达 205 → 8。检测和 ID 未变，显示读数可能稍滞后，漏检时不补画。未确认目标和非跟踪类别改用细框及雷达点。见 [BENCHMARKS §2.24](BENCHMARKS.md)。
+
+- `feature/cpp-mot-tracking` 在第一阶段基础上添加 `--tracker greedy`。默认 `off`，保留原检测 JSON。HUD 与 JSON 现从第 1 帧对齐。
+- 开启后，car 在排序前按画布坐标匹配。视频标签、24 个观测点以内的渐变尾迹、雷达点与网页表格共享轨迹 ID 和色位。空检测帧照常更新，回绕清状态。未确认或非 car 的 `track_id` 为空，无有效投影时不画雷达点。画面拥挤时优先保留真实点和框。
+- 板端实测 720P q80 开启后 25.00 FPS、1080P q92 为 21.56 FPS（各单轮）。两种模式的看板验收各 6/6，详见 [BENCHMARKS §2.23](BENCHMARKS.md)。这是高分 IoU 基线，下一步仍需处理低分续轨、遮挡、换号评估和长稳测试。
+
+## 2026-12-12 · 8090 车辆跟踪第一阶段（历史记录）
+
+- `feature/cpp-mot-tracking` 从 `a77be72` 开发。板端隔离构建和测试已完成，线上服务未替换。
+- 看板新增 `--conf-threshold`、`--nms-threshold`、`--low-conf-threshold`、`--max-frames`。默认显示门槛 0.25，同类 NMS 0.45，低分收集关闭。单圈显示框与原版一致。
+- C++ 高分 IoU 跟踪器已通过独立单测和真实 car 框回放。当时尚未接入看板，后续进展见上节。
+- [开发报告](tech_notes/CPP_MOT_PHASE1.md) · [实测与限制](BENCHMARKS.md) §2.22。未做整机服务联动回归和跟踪质量评估。
+
+> **2026-12-11 · 语音/路由层的一批实测缺陷 + 232 条判据测试**（详见下方「12-10/11」一节）：
 > ①只读咨询守卫：问「有什么进程」时模型曾连写 4 次 LED、5 轮撞上限、一个字没答
 > ②ASR 同音字纠错表（真语料：抗板→看板、座机/斗击→舵机、观种/灯钟→跟踪）
 > ③「关闭摄像头」分支提前 + 允许省略主语，修「关闭舵机跟踪摄像头」只停追踪不放 UVC
@@ -25,7 +81,7 @@ RK3588 EVM3588-B 边缘AI校招项目 + Linux 应用层学习。
 > ②tracker 新增 9101 控制面（独立线程，实测 `/stream` 拉流时 `/status` 4004ms 超时而控制面 0.7ms）
 > ③追踪目标从写死 person 改成 COCO 80 类可选，加锁定迟滞 + 相机运动补偿（43 项单测）
 > ④顺带修 3 个真缺陷：`/status.objects` 恒 0、`det_count` 恒 0、启动姿态两个真源
-> ⑤gimbal 两个 unit 收进 `lab/services/`（7→9 个），回归 **23/23**。
+> ⑤gimbal 两个 unit 收进 `services/`（7→9 个），回归 **23/23**。
 >
 > 更早:**2026-11-21 凌晨 · 安全止血 + 主链路复原**（详见下方「11-20/21 收尾」一节）：
 > ①板子 root 口令已换（历史里泄露的那份失效）②8 个脱敏提交终于 push 上 `origin/main`
@@ -151,7 +207,7 @@ mode=hold  locked=true  has_target=false     ← 自相矛盾
 
 - 2026-11-12 云台确实没接。当天实测说「启动舵机跟随」，2B 模型调了
   `control_service(name=voice)` 把自己关掉 → 当时的正确止血是在
-  [`lab/agent/rkllm_embodied_agent.cpp`](../lab/agent/rkllm_embodied_agent.cpp) 里写死一句
+  [`edgeagent/agent/rkllm_embodied_agent.cpp`](../edgeagent/agent/rkllm_embodied_agent.cpp) 里写死一句
   「舵机云台还没接入」并 `return true` 短路，同时 prompt 禁止为云台调任何 `control_service`。
 - 2026-11-17 云台跑通，**这句话没人回来删**。
 - 修法不是再写一句新常量，而是**每次现查三处真源**：
@@ -174,7 +230,7 @@ mode=hold  locked=true  has_target=false     ← 自相矛盾
   **为什么不挂 8080**：8080 的 HTTP 线程单线程阻塞，实测有 `/stream` 客户端时
   `/status` **4004 ms 超时**，而 9101 同期 **0.7 ms**。挂 8080 = 一开网页云台就失控。
 - **多类别追踪**：`--target-class <名字|下标>`，COCO 80 类任选（原来写死 `person`）。
-- **锁定迟滞 + 相机运动补偿**：抽成 [`gimbal_target.hpp`](../esp32_gimbal/host/gimbal_target.hpp)
+- **锁定迟滞 + 相机运动补偿**：抽成 [`gimbal_target.hpp`](../edgeagent/gimbal/host/gimbal_target.hpp)
   纯函数，43 项单测。补偿用**已知的云台转角**而不是光流（自己转了多少度是已知量，
   比估计量准且省 CPU）。对照数据：云台转 7°，补偿后 IoU **1.000**，不补偿 **0.145**。
 - **Agent 工具**：`get_gimbal_status` / `control_gimbal(action, target)`；
@@ -212,7 +268,7 @@ mode=hold  locked=true  has_target=false     ← 自相矛盾
 - `gimbal-tracker.service` 原写着 `w4_edgevision_gimbal_preview.v2`，板上跑的是 `v6_home`。
   重写后：`Requires=gimbal-bridge`、`ExecStartPre` 等 9100、`Restart=on-failure`、
   `KillSignal=SIGKILL` + `SuccessExitStatus=SIGKILL`、参数走 `/etc/default/gimbal-tracker`。
-- 两个 unit 从 `esp32_gimbal/` 移进 [`lab/services/`](../lab/services)（与其他服务同一权威副本），
+- 两个 unit 从 `edgeagent/gimbal/` 移进 [`services/`](../services)（与其他服务同一权威副本），
   `7 → 9` 个 unit，`control_service` 别名 `6 → 7`。
 - 实测 systemd 托管：`tracker active / NRestarts=0`、9100+9101+8080 均在听、
   `/status` 与 9101 的 pan/tilt 一致。
@@ -228,7 +284,7 @@ mode=hold  locked=true  has_target=false     ← 自相矛盾
 | **举正对镜头、屏朝外** | **98.5%（445/452）** | **0.87** | **249×435** | **91.3%** |
 
 自然语言链路：「用云台追手机」→ 0.05s → 设备回读 `target_class=67 / LOCK`。
-自检脚本 [`phone_check.py`](../esp32_gimbal/host/phone_check.py)
+自检脚本 [`phone_check.py`](../edgeagent/gimbal/host/phone_check.py)
 （同时采 9000 检出与 8080 角度，把"检出"和"云台动没动"放同一条时间线 ——
 "它转了"可能只是丢目标回位，不等于"在追手机"）。
 
@@ -301,7 +357,7 @@ pitch 跟随 tilt（物理角 = 2×tilt）；补全小目标尺寸；单角失�
 统统去追 car。这类 bug 不报错，只"追错东西"，用户几乎不可能怀疑到路由表上。
 **通用规则：任何 if-else 关键词链，越具体的词越靠前。**
 
-**修法**：不是再补几个词，而是抽出 `lab/agent/gimbal_intent.hpp` 做单一实现，
+**修法**：不是再补几个词，而是抽出 `edgeagent/agent/gimbal_intent.hpp` 做单一实现，
 配 `test_class_route.cpp`（50 条断言，0.1 秒跑完）。测试**直接 include 同一份头文件**，
 不在测试里抄第二份公式 —— 本项目在 3D 框坐标上吃过"两份实现必然漂移"的亏。
 
@@ -345,7 +401,7 @@ pitch 跟随 tilt（物理角 = 2×tilt）；补全小目标尺寸；单角失�
 
 ### 测试：从"断言应该含什么"扩到"断言不许发生什么"
 
-新增 [`esp32_gimbal/host/test_intent_negative.cpp`](../../esp32_gimbal/host/test_intent_negative.cpp)
+新增 [`edgeagent/gimbal/host/test_intent_negative.cpp`](../edgeagent/gimbal/host/test_intent_negative.cpp)
 **83 条反例断言**。这是审计指出的根因：
 
 > 原来的测试只断言"应该含某个词"。但这一类 bug 的危害是**执行了不该执行的动作**，
@@ -411,14 +467,14 @@ pitch 跟随 tilt（物理角 = 2×tilt）；补全小目标尺寸；单角失�
   周级工作量且抢 NPU。Agent 会**明确拒掉**并给出最接近的类别。
 - **完整 MOT（ByteTrack/GMC）** —— 本次是"锁定迟滞 + 角度补偿"的轻量方案。
   `track/` 里的 numpy 原型没接主线（依赖 scipy），够不够用要先测再定。
-- **近场人像**仍被 `top_cut` 拒 —— 几何约束，见 `esp32_gimbal/README.md` 8.7.5。
+- **近场人像**仍被 `top_cut` 拒 —— 几何约束，见 `edgeagent/gimbal/README.md` 8.7.5。
 
 ## 2026-12-03 双路 USB 摄像头连续 YOLO 检测
 
-- 同一进程内，两条线程分别从 `/dev/video81` 和 `/dev/video83` 取帧，各自完成 OpenCV 解码、预处理、RKNN 推理和后处理。入口为 [edgevision_dual_camera.cpp](../lab/vision/edgevision_dual_camera.cpp)。
+- 同一进程内，两条线程分别从 `/dev/video81` 和 `/dev/video83` 取帧，各自完成 OpenCV 解码、预处理、RKNN 推理和后处理。入口为 [edgevision_dual_camera.cpp](../edgevision/gateway/edgevision_dual_camera.cpp)。
 - 板端使用 `--dual-yolo` 完成短测。两路各读到并推理 139 帧，分别达到 **27.72 和 27.74 检测 FPS**。完整条件与计时范围见 [BENCHMARKS §2.14](BENCHMARKS.md#214-双路-usb-摄像头连续-yolo-检测2026-12-03)。
 - 两路各保存首帧检测图，已人工核对绿框落在各自画面的人物上。
-- [电脑网页预览](../lab/vision/edgevision_dual_preview.py)在 RK3588 本机提供两路持续更新的 JPEG。两条检测线程限频发布最新图，网页展示两路实时状态。板端地址为 `127.0.0.1:8091`，电脑通过 SSH 转发访问。实机短测中，20 FPS 预览模式下电脑每路实收约 19.5 张新图/秒，板端同期两路各约 30 检测 FPS。`--rotate-81` 可校正相机 A 的倒置画面。
+- [电脑网页预览](../edgevision/gateway/edgevision_dual_preview.py)在 RK3588 本机提供两路持续更新的 JPEG。两条检测线程限频发布最新图，网页展示两路实时状态。板端地址为 `127.0.0.1:8091`，电脑通过 SSH 转发访问。实机短测中，20 FPS 预览模式下电脑每路实收约 19.5 张新图/秒，板端同期两路各约 30 检测 FPS。`--rotate-81` 可校正相机 A 的倒置画面。
 - 下一步做长时间运行和单路拔插后的恢复验证。
 
 ## 2026-11-20/21 收尾：安全止血 + 主链路复原（板端实测）
@@ -521,7 +577,7 @@ bash /root/run_agent.sh --no-restore       # 用完不自动恢复网关
   - 实测 **24~27 fps**(720p MJPEG q80,144KB/帧,带宽 ≈3.7MB/s),端到端验收 6/6 全绿
   - 端点:`/`(网页) `/api/stats`(JSON 结构化指标 + dets) `/snapshot`(单帧 JPEG) `/stream`(MJPEG)
 - **新模型(DFL-Free)测速**:`cd /root/lab && ./bench_dflfree /root/edgevision/data/models/yolov8n_dflfree_rk3588_i8.rknn 200`
-- **mAP 评估**:`python convert/eval_map.py --model data/models/yolov8n_dflfree.onnx`(PC)/ `--preds int8_preds.txt`(读板端结果)
+- **mAP 评估**:`python models/convert/eval_map.py --model data/models/yolov8n_dflfree.onnx`(PC)/ `--preds int8_preds.txt`(读板端结果)
 - 跑 NPU:`cd /root/edgevision && ./deploy/cpp/build_native/edgevision_pro_rknn`
 - 板端测速(板上 `/root/lab/`):`./bench_npu <model> 200` / `./bench_multicore <model> 100`
 - 硬件状态:
@@ -531,7 +587,7 @@ bash /root/run_agent.sh --no-restore       # 用完不自动恢复网关
   - TF 卡已挂 `/mnt/tf`(开机自动挂载)
 
 - **ESP32-S3 SG90 云台执行器(2026-11-03 首次跑通)**:
-  - 工程:`rk3588-edge-ai/esp32_gimbal/`(ESP-IDF v6.0.1,非 Arduino),板上固件 `esp32_gimbal.bin` 211,568 B
+  - 工程:`rk3588-edge-ai/edgeagent/firmware/`(ESP-IDF v6.0.1,非 Arduino),板上固件 `esp32_gimbal.bin` 211,568 B
   - **实测**:`P 45 0` → 回读 `pw_avg=2000us per_avg=20000us`(理论 2000us,逐位对得上);
     连续 ±35° 摆动 18 秒 24 条命令全部 `OK`;舵机上电即自锁
   - **接线**(已验证可用):
@@ -541,7 +597,7 @@ bash /root/run_agent.sh --no-restore       # 用完不自动恢复网关
     舵机 橙 → ESP32 GPIO14
     ESP32 `USB` 口 → 电脑（板子自己供电 + 通信）
     ```
-  - **一键构建**:`pwsh -File esp32_gimbal\build.ps1 -Flash`
+  - **一键构建**:`pwsh -File edgeagent/gimbal\build.ps1 -Flash`
     (自动同步到 ASCII 路径规避 cmake 中文路径崩溃 → 构建 → 回拷产物 → 按 VID/PID 找端口烧写;
     `-Doctor` 只体检环境)
   - **工具**:`host/esp32_find.py`(按 VID/PID 自动找 COM 口)、`sweep.py`、`scan_pins.py`、
@@ -586,7 +642,7 @@ bash /root/run_agent.sh --no-restore       # 用完不自动恢复网关
 ### ✅ 学习线第五阶段 M1(IPC)已完成实测(2026-10-29)
 - **补的是第一阶段漏掉的整块**:第 1~4 周做了 文件IO/进程/线程/Socket/epoll,
   **唯独没做进程间通信**。面试出现频率与 epoll 同级。
-- **交付**:`lab/ipc/{ipc_bench.cpp, spin_cost.cpp, README.md, results_20261029.txt, spin_cost_results.txt}`
+- **交付**:`examples/ipc/{ipc_bench.cpp, spin_cost.cpp, README.md, results_20261029.txt, spin_cost_results.txt}`
   (板端 `/root/lab/ipc/`),8 种机制 × 3 种载荷 × 延迟/吞吐/CPU 三维实测。
 - **核心数字**(248B 定长帧 RTT,`taskset -c 6,7`,后台服务已停):
   `shm_spin 0.583us` < `unix_stream 5.83us` < `pipe/fifo 7.0us` < `shm_sem 8.17us` < `tcp 13.1us`
@@ -596,7 +652,7 @@ bash /root/run_agent.sh --no-restore       # 用完不自动恢复网关
 - **等待策略实测**(`spin_cost.cpp`):缓冲填满时 `spin` 让生产者 **CPU 100%**(1680ms CPU / 1680ms 墙钟),
   而 `sem` 只要 **0.27ms**、`adaptive` **0.44ms**;但缓冲足够大时**四者毫无差别**(0.03~0.04ms)
   → 工程最优是先加深队列,其次才是选 adaptive(真实 futex 自适应自旋的动机,自己量出来了)。
-- **踩坑 3 条**(详见 `lab/ipc/README.md` 第 3.2 节与下文):
+- **踩坑 3 条**(详见 `examples/ipc/README.md` 第 3.2 节与下文):
   ① 首版 SPSC 用「单槽 + 二值 flag」在单向灌模式下丢消息 → 板上留下两个 99.6% CPU 的孤儿进程,
   把 load 顶到 3.56 导致 SSH 断连;修法 = 环形缓冲 + `PR_SET_PDEATHSIG` + 自旋超时。
   ② SysV 信号量带 `SEM_UNDO` 时,每进程补偿表上限 32767 条(`SEMVMX`),
@@ -615,11 +671,11 @@ bash /root/run_agent.sh --no-restore       # 用完不自动恢复网关
   2 分钟真实环境音切出 **26 段**。
 - **TTS(合成)**:`vits-zh-fanchen-C`(116 MB),线程消融 1/2/**4**/6 → **4 线程最优 RTF 0.564**
   (A76 只有 4 个大核,6 线程反而退到 0.679)。**闭环验证**:TTS 生成的 wav 再喂 ASR 能识别回原文,只差两个同音字。
-- **常驻 TTS 服务**:`lab/voice/tts_daemon.cpp`(AF_UNIX,协议 `[u32 len][utf8]` → `[i32 sr][i32 n][i16 PCM]`),
+- **常驻 TTS 服务**:`edgeagent/voice/tts_daemon.cpp`(AF_UNIX,协议 `[u32 len][utf8]` → `[i32 sr][i32 n][i16 PCM]`),
   把每次 `fork/exec` 的 **3.70 s 固定加载开销**摊掉 —— 同一句 15 字 **5.5 s → 1.8 s**。
-- **编排网关**:`lab/voice/voice_gateway.cpp`,麦克风`hw:0,0` → VAD+ASR 子进程 → Agent 子进程 → 分句 TTS → 重采样 48k → `aplay hw:2,0`,
+- **编排网关**:`edgeagent/voice/voice_gateway.cpp`,麦克风`hw:0,0` → VAD+ASR 子进程 → Agent 子进程 → 分句 TTS → 重采样 48k → `aplay hw:2,0`,
   用 `pipe+dup2` 重定向、`SIGSTOP/SIGCONT` 做半双工(播报时冻 ASR 防自激)、`SIGINT/SIGTERM` 有序回收子进程。
-  启停脚本 `lab/voice/voice_start.sh`。
+  启停脚本 `edgeagent/voice/voice_start.sh`。
 - **踩坑(板载 ES8388 三个硬约束)**:①**不支持 16 kHz**(必失败,44100/48000 才行)②**只收双声道**(单声道报
   `Channels count non available`)③**`plughw` 插件失效** → 只能手动重采样+复制声道。
   隐藏陷阱:**`PCM Volume` 150(−21 dB)实测完全听不到**,192(0 dB)才正常 → 极易误判成「链路不通」。
@@ -741,11 +797,11 @@ alias = `dashboard_cam`，与 mp4 模式的 `dashboard` 区分。
 ## 第二阶段进展(第 5~7 周):端侧推理深度剖析与模型优化 —— 核心已完成
 
 ### ✅ 1. 真实画框与后处理(所见即所得)—— 完成，且做成了网页实时预览
-- `lab/vision/edgevision_preview_real.cpp`:用新模型 + `dflfree::decode` 画**真实检测框**。
+- `edgevision/gateway/edgevision_preview_real.cpp`:用新模型 + `dflfree::decode` 画**真实检测框**。
   原来 `w4_edgevision_preview.cpp` 里那两个 "Person 96%" / "Object 91%" 是**写死的假框**，且模型跑完 `want_float=0` 拿完就 release，检测结果从未被使用。
 - 浏览器直接看:`http://<board-ip>:8080`（`/` 网页外壳、`/stream` MJPEG、`/snapshot` 单帧）
 - 预处理改为 letterbox；HUD 实时显示 `NPU xx ms + Decode xx ms + FPS + obj 数`
-- 离线验证工具:`deploy/cpp/bench/preview_detect.cpp`
+- 离线验证工具:`edgevision/benchmark/preview_detect.cpp`
 
 ### ✅ 2. 改模型导出砍 DFL 头 —— 完成（原目标"36ms → 20ms 以内"，实际 20.58ms）
 - 单帧全链路 **37.19 ms → 20.58 ms（-44.7%），48.6 FPS**（原 26.9 FPS）
@@ -757,7 +813,7 @@ alias = `dashboard_cam`，与 mp4 模式的 `dashboard` 区分。
 ### ✅ 3. 量化精度验证 —— 补上了真 mAP（不再是"9 张 top-1"）
 - COCO128（128 张带标注 / 929 个 GT / 71 类）:**FP32 mAP@0.5 = 0.6087 → INT8 = 0.6002，掉点 0.85 个百分点（-1.4%）**
 - 对照实验:合成色块校准集会让 cls 分支塌缩成常数 0.5（-38.5%），换实拍增强样本恢复正常
-- 工具:`convert/eval_map.py`（PC）+ `deploy/cpp/bench/eval_dump.cpp`（板端导预测）
+- 工具:`models/convert/eval_map.py`（PC）+ `edgevision/benchmark/eval_dump.cpp`（板端导预测）
 - 详细口径与局限:`docs/BENCHMARKS.md` 2.4 节
 
 ### ✅ 4. 把新模型接进 9000 网关（工业级闭环）—— 完成（2026-10-23）
@@ -797,11 +853,11 @@ alias = `dashboard_cam`，与 mp4 模式的 `dashboard` 区分。
    - 测试协议：**先 `systemctl stop edgevision` 释放 `/dev/video81`，测完必须 `start` 恢复**
    - 文档:`stereo3d/docs/{BENCHMARKS,PIPELINE,LEARNING_NEXT}.md` + `stereo3d/docs/CALIB_FORMAT.md`
 3. ✅ **第三阶段：Edge AI Agent 联动（首发通关）**：
-   - 板端 C++ 控制面 RPC 服务 `lab/agent/edgevision_agent_server.cpp`（端口 8088）上线，提供 7 温区监控、NPU 3核负载、LED 物理灯控制、9000 端口目标检测采样三大原子硬件工具；
-   - PC 客户端 `lab/tests/edge_agent_client.py` 成功打通，内置 ReAct 思考规划引擎（Thought -> Action -> Observation -> Final Answer），实操跑通多步自主巡检。
+   - 板端 C++ 控制面 RPC 服务 `edgeagent/agent/edgevision_agent_server.cpp`（端口 8088）上线，提供 7 温区监控、NPU 3核负载、LED 物理灯控制、9000 端口目标检测采样三大原子硬件工具；
+   - PC 客户端 `edgeagent/tests/edge_agent_client.py` 成功打通，内置 ReAct 思考规划引擎（Thought -> Action -> Observation -> Final Answer），实操跑通多步自主巡检。
    - **端侧大模型 RKLLM 原生推理通关（2026-10-24）**：成功部署 `rkllm-runtime v1.3.1`，加载 **Qwen3.5-2B (W8A8, 2.8GB)**，实测调用 NPU 3核与 4个 A76 大核，跑通代数与逻辑推理，系统空闲内存稳定保持 **6.1 GB**！
    - ✅ **纯端侧原生具身智能体 (On-Device Embodied Agent) 闭环首发通关（2026-10-24）**：
-     - 程序：`/root/rkllm_deploy/rkllm_embodied_agent`（源码 `lab/agent/rkllm_embodied_agent.cpp`）；
+     - 程序：`/root/rkllm_deploy/rkllm_embodied_agent`（源码 `edgeagent/agent/rkllm_embodied_agent.cpp`）；
      - 技术架构：无需任何 PC、云端 API 与外网，在 RK3588 单板 NPU 上完成 **大模型推理 -> 原生 Tool Calling 决策 -> 拦截调度 -> Linux sysfs 硬件交互 -> 物理数据回填 -> 终局人话汇报** 100% 本地闭环！
      - 具身能力 1 (物理硬件感知)：自然语言询问板子温度/状态，模型自主触发 `get_system_health`，实测读出 SOC: **34.23°C**、NPU: **35.15°C**、NPU负载: **65%**、可用内存: **4427MB**，并精准总结回答；
      - 具身能力 2 (物理执行器控制)：自然语言下达“把板载指示灯调成急闪报警模式”，模型自主提取参数 `mode="alarm"` 并写入 `/sys/class/leds/work/` 驱动节点，板载 LED 进入 100ms 爆闪；下达“恢复正常心跳”，模型自主调用 `mode="heartbeat"` 恢复呼吸闪烁！
@@ -817,20 +873,20 @@ alias = `dashboard_cam`，与 mp4 模式的 `dashboard` 区分。
 ## 第三阶段可靠性强化(2026-10-24 晚):P0 修复 + 回归测试 + 巡检守护 + ASR 选型
 
 ### ✅ P0 工具层可靠性修复 —— 完成
-- 新版 Agent:`/root/rkllm_deploy/rkllm_embodied_agent_p0`(源码 `lab/agent/rkllm_embodied_agent.cpp`,板上副本 md5 ed9e2ec6ef7a7e5d13062513fce16c64,原文件保留未动)
+- 新版 Agent:`/root/rkllm_deploy/rkllm_embodied_agent_p0`(源码 `edgeagent/agent/rkllm_embodied_agent.cpp`,板上副本 md5 ed9e2ec6ef7a7e5d13062513fce16c64,原文件保留未动)
 - 修复四件事:
   1. `control_led` 白名单(heartbeat/alarm/on/off),非法值不碰 sysfs 直接报 `invalid_mode`;每步写检查+回读比对(`readback_mismatch`)
   2. **alarm 假成功根因**:板内核 5.10.110 没编 `CONFIG_LEDS_TRIGGER_TIMER`,写 trigger=timer 是 EINVAL,旧代码不查返回值 → 改用户态 100ms 爆闪(fork+execl,pid 记 `/tmp/edgevision_led_alarm.pid`)
   3. `get_vision_telemetry` 收满 248B 才算成功,离线/超时/半帧/畸形分得清,双采样比 frame_id 判新鲜(`fresh` 字段),检测框带坐标
   4. 工具轮数耗尽打未完成警告,不再装作跑完
 - **连带坑**(TROUBLESHOOTING 第 20/21 条):fork 子进程继承 NPU 内存映射会钉死 NPU(`rkllm_init errno 14`),必须 fork 后立即 execl
-- 冒烟证据:`lab/docs/p0_smoke_evidence.md` + 板上 `/root/rkllm_deploy/p0_smoke/`
+- 冒烟证据:`docs/evidence/p0_smoke_evidence.md` + 板上 `/root/rkllm_deploy/p0_smoke/`
 
 ### ✅ 回归测试体系 —— 交付并全部通过
 - **板上实测 12/12 通过(100%)**，2026-10-24 22:17，含故障注入用例（`--with-faults`：临时停 edgevision 验视觉离线，finally 自动恢复 active ✔）
 - 单用例耗时 13.7~66.0s（LLM 端侧推理为主），全套 ~6.5 min；结果落 `_workbench/test_results/20261024_221738/{results.json,summary.md}`
-- `lab/tests/agent_regression_test.py`(876 行纯标准库)：12 用例 T01~T12，支持 `--only T03,T04` 只重跑、`--out-dir` 指定结果目录；契约解析锚中文标记
-- `lab/tests/bench_contention_sampler.py`：每秒采温区/NPU 三核/内存 → CSV（600 样本实测：zone0 中位 33.31°C，NPU 均值中位 14% / p90 63.5%，内存 4.41~6.65GB）
+- `edgeagent/tests/agent_regression_test.py`(876 行纯标准库)：12 用例 T01~T12，支持 `--only T03,T04` 只重跑、`--out-dir` 指定结果目录；契约解析锚中文标记
+- `edgeagent/tests/bench_contention_sampler.py`：每秒采温区/NPU 三核/内存 → CSV（600 样本实测：zone0 中位 33.31°C，NPU 均值中位 14% / p90 63.5%，内存 4.41~6.65GB）
 - `docs/tech_notes/AGENT_TEST_PLAN.md`：用例表 + 指标口径 + NPU 竞争实测流程 + 故障注入安全协议
 - **回归过程中修掉 2 个真 bug + 1 个用例缺陷**（详见 TROUBLESHOOTING 第 22 条）：
   1. 爆闪子进程继承 stdout 管道 → 命令卡死 270s（修：exec 前 0/1/2 重定向 /dev/null；270s→21s）
@@ -839,16 +895,16 @@ alias = `dashboard_cam`，与 mp4 模式的 `dashboard` 区分。
 - 另外补了 sys_prompt 条件决策准则（原来「有人就报警否则呼吸」会跳过视觉直接控灯）
 
 ### ✅ 快慢双系统巡检守护(快层) —— 交付并完成真实闪灯验收
-- `lab/agent/edgevision_patrol_daemon.cpp`:独立 C++17,5s 周期采温度/NPU/视觉帧,状态机 NORMAL/PERSON_ALERT/THERMAL_ALERT 带迟滞,事件写 `/root/patrol/patrol_events.log` + `llm_pending.jsonl` 供慢层 LLM 消费
+- `edgeagent/patrol/edgevision_patrol_daemon.cpp`:独立 C++17,5s 周期采温度/NPU/视觉帧,状态机 NORMAL/PERSON_ALERT/THERMAL_ALERT 带迟滞,事件写 `/root/patrol/patrol_events.log` + `llm_pending.jsonl` 供慢层 LLM 消费
 - 设计原则:**快层绝不加载 LLM**(NPU 竞争/时延/可靠性三理由)
 - **LED alarm 假成功已修**(与 Agent 同一根因):原代码写 `trigger=timer`,本板内核没编 `CONFIG_LEDS_TRIGGER_TIMER` 必返 EINVAL 且不查返回值 → 改为用户态爆闪
 - **阈值可命令行配置**:`--temp-enter/--temp-exit/--person-score` 等,默认仍是 75/70°C(不为演示写死)
 - 单实例 flock 锁,防止两个守护同时抢灯
 - **真实闪灯验收通过**(占空比判据):阈值压到 20°C 触发 THERMAL_ALERT,实测 LED 占空比 **49.7% vs heartbeat 基线 20.0%(+29.7pp)**,6s 内翻转 73 次;事件真实落盘
-- 设计文档:`docs/tech_notes/PATROL_DAEMON_DESIGN.md`;验收证据:`lab/docs/patrol_led_evidence.md`
+- 设计文档:`docs/tech_notes/PATROL_DAEMON_DESIGN.md`;验收证据:`docs/evidence/patrol_led_evidence.md`
 
 ### ✅ 多步演示闭环(两幕) —— 交付并全部 PASS
-- `lab/tests/agent_multistep_demo.py`(纯标准库):第一幕守护真实告警闪灯 + 第二幕 Agent 一条自然语言多步研判汇报
+- `edgeagent/tests/agent_multistep_demo.py`(纯标准库):第一幕守护真实告警闪灯 + 第二幕 Agent 一条自然语言多步研判汇报
 - 第一幕 PASS:占空比 49.7% vs 20.0%,事件日志与 `llm_pending.jsonl` 均真实落盘
 - 第二幕 PASS:端到端 **106.5s**(三次独立测量 106.5 / 112.2 / 123.9s,差异来自每轮生成 token 数不同),工具链 **4~5 个不同工具**(`get_system_health → get_patrol_events → get_led_status → control_led`,部分轮次还调了 `get_vision_telemetry`),Observation **20~29 条**全合法 JSON,未触步数上限,输出 **1315~1350 字**中文研判
   - ⚠️ 口径说明:这里是三次演示的区间值,不是单次精确值;早期本行曾写死「4 个工具 / 20 条 / 1335 字」= 仅第一次演示那次的数据
@@ -891,7 +947,7 @@ alias = `dashboard_cam`，与 mp4 模式的 `dashboard` 区分。
 - **根因**:`build_native/CMakeCache.txt` 里 `CMAKE_BUILD_TYPE` 是**空的**,`flags.make` 里
   `CXX_FLAGS = -std=gnu++17` —— **一个 `-O` 都没有**。项目此前记录的全部 CPU 侧耗时
   (MJPG 软解 7.76ms / letterbox / DFL 解码 3.09ms / CSC 51~65ms)都是**悲观值**。
-- **改动**(`deploy/cpp/CMakeLists.txt`,206→222 行):默认 Release、`-O3 -DNDEBUG` + 架构标志
+- **改动**(`edgevision/CMakeLists.txt`,206→222 行):默认 Release、`-O3 -DNDEBUG` + 架构标志
   自动探测 `-mcpu=cortex-a76.cortex-a55`(失败降级 `-mtune=cortex-a76`)、`option(BUILD_BENCH OFF)`
   把 bench 纳入同一口径、预留 `if(EXISTS src/mpp_jpeg_encoder.cpp)` 集成点、构建摘要打印
 - **A/B 实测**(`taskset -c 6` 绑大核,6 轮交替):
@@ -916,7 +972,7 @@ alias = `dashboard_cam`，与 mp4 模式的 `dashboard` 区分。
 - 数据:`docs/BENCHMARKS.md` 2.8 节;所有结论都有 6 轮原始日志 + 5 次生产 A/B 日志
 
 ### ❌ MPP 硬编 JPEG —— 实测否掉(负结论,价值在于不写进简历当成功)
-- `deploy/cpp/{include/mpp_jpeg_encoder.h, src/mpp_jpeg_encoder.cpp, bench/bench_jpeg_encoder.cpp}`
+- `edgevision/{include/mpp_jpeg_encoder.h, src/mpp_jpeg_encoder.cpp, bench/bench_jpeg_encoder.cpp}`
   已实现并验证正确(NV12 输入,输出标准 baseline JPEG,9 图 Y-PSNR 42.46dB / 1280×720 49.27dB)
 - **但速度输给软编**:1280×720 mean **7.24 vs 6.65 ms(1.07~1.09×)**;640×640 也是 1.13~1.20×;
   分辨率扫描 64×64~960×540 **全部档位硬编更慢**;4 路并行软编快 **1.88×**
@@ -938,9 +994,9 @@ alias = `dashboard_cam`，与 mp4 模式的 `dashboard` 区分。
 ### 交付物
 | 文件 | 行数 | 说明 |
 |---|---|---|
-| `deploy/cpp/src/edgevision_dashboard_main.cpp` | 783 | 主程序:mp4 循环 → letterbox 640 → NPU → 跨类别去重 → BEV 投影 → 3D 框 + 雷达 + HUD → MJPEG over HTTP |
-| `deploy/cpp/include/bev_render.hpp` | — | 共享渲染层(header-only):`class_color` / `draw_3d_box` / `draw_2d_fallback` / `render_bev_radar` / `paste_radar` |
-| `deploy/cpp/web/dashboard.html` | 1270 | 单文件前端,零外链(唯一 `src` 取值 = `/stream`),深色 HUD + 500ms 轮询 `/api/stats` + 断流自愈 |
+| `edgevision/pipeline/edgevision_dashboard_main.cpp` | 783 | 主程序:mp4 循环 → letterbox 640 → NPU → 跨类别去重 → BEV 投影 → 3D 框 + 雷达 + HUD → MJPEG over HTTP |
+| `edgevision/pipeline/bev_render.hpp` | — | 共享渲染层(header-only):`class_color` / `draw_3d_box` / `draw_2d_fallback` / `render_bev_radar` / `paste_radar` |
+| `edgevision/web/dashboard.html` | 1270 | 单文件前端,零外链(唯一 `src` 取值 = `/stream`),深色 HUD + 500ms 轮询 `/api/stats` + 断流自愈 |
 | `scripts/verify_bev_dashboard.py` | 997 | 端到端验收脚本,纯标准库 6 类检查(页面/stats/snapshot/stream/并发/帧变化性) |
 
 ### 实测数字(200 样本,`/api/stats` 直采;口径见 `BENCHMARKS.md` 2.10)
@@ -959,7 +1015,7 @@ alias = `dashboard_cam`，与 mp4 模式的 `dashboard` 区分。
    COCO mAP 0.6087/0.6002 就是按它算的 → 改它会让已有指标全部失效。**去重放在看板业务层,口径隔离优先于代码复用。**
    实测丢弃率 ≈0.18 框/帧。
 
-### 明确未实现(不要对外宣传)
+### 当时未实现（历史口径，本地进展见 §2.26、§2.27）
 H.264 硬解(仍是 libavcodec 软解 5.42ms)/ RGA CSC / DMA-BUF 零拷贝 / 目标跟踪(`#idx` 跨帧不连续)/
 RTSP / 摄像头输入(当前只吃视频文件)/ 30fps(实际 24~27,是原速的 82~90%)
 
@@ -982,10 +1038,10 @@ Agent 只有「历史事件日志」和「写死的默认值 75」两个来源,�
 
 | 位置 | 改动 |
 |---|---|
-| `lab/agent/edgevision_patrol_daemon.cpp` | 每周期原子写 `/root/patrol/patrol_state.json`(pid/running/阈值/state/led/updated_at/stale_after_s);启动时自检残留僵尸态并恢复 heartbeat;退出写 `STOPPED` |
-| `lab/agent/rkllm_embodied_agent.cpp` | 新增工具 `get_patrol_status`(失联三条件:running + 时间戳未过期 + `kill(pid,0)==0`);删掉 `get_system_health` 的 `status` 结论字段;修复 `get_patrol_events` 丢弃 DAEMON_START 阈值的问题;重写 sys_prompt(「告警阈值 ≠ 物理过热阈值」) |
-| `lab/services/edgevision-patrol.service` | 纳入 systemd:`Restart=always` + `ExecStopPost` 恢复 heartbeat + `SuccessExitStatus=0 3`(单实例锁撞码不算失败) |
-| `lab/services/edgevision-patrol.default` | → `/etc/default/edgevision-patrol`,阈值走 `PATROL_ARGS`,验收改文件即可 |
+| `edgeagent/patrol/edgevision_patrol_daemon.cpp` | 每周期原子写 `/root/patrol/patrol_state.json`(pid/running/阈值/state/led/updated_at/stale_after_s);启动时自检残留僵尸态并恢复 heartbeat;退出写 `STOPPED` |
+| `edgeagent/agent/rkllm_embodied_agent.cpp` | 新增工具 `get_patrol_status`(失联三条件:running + 时间戳未过期 + `kill(pid,0)==0`);删掉 `get_system_health` 的 `status` 结论字段;修复 `get_patrol_events` 丢弃 DAEMON_START 阈值的问题;重写 sys_prompt(「告警阈值 ≠ 物理过热阈值」) |
+| `services/edgevision-patrol.service` | 纳入 systemd:`Restart=always` + `ExecStopPost` 恢复 heartbeat + `SuccessExitStatus=0 3`(单实例锁撞码不算失败) |
+| `services/edgevision-patrol.default` | → `/etc/default/edgevision-patrol`,阈值走 `PATROL_ARGS`,验收改文件即可 |
 
 **实测(同一块板、同一问题)**:
 - 守护在跑(20°C):快照 `state=THERMAL_ALERT / led=alarm`,LED 采样 `255 0 255 0 255 0 255 0`;
@@ -1033,20 +1089,20 @@ Aborted
 
 | 文件 | 说明 |
 |---|---|
-| `esp32_gimbal/host/w4_edgevision_gimbal_preview.cpp` | 崩的就是它;另加 `/status` 的 `dropped`/`reopens`/`badjpeg` 字段 + 网页面板「采集健康度」+ `imencode` 保护 |
-| `lab/vision/edgevision_gateway.cpp` | ⚠️ **最重要**:`edgevision.service` 7×24 常驻的 9000 网关,同一 bug 同样的设备/格式,只是没崩过 |
-| `lab/vision/edgevision_preview_real.cpp` | 8080 老预览,同一裸模式 |
-| `deploy/cpp/src/edgevision_dashboard_main.cpp` | 8090 看板当前跑 mp4 不吃摄像头,但 `--cam` 一开就是同一颗雷,先挡上 |
+| `edgeagent/gimbal/host/w4_edgevision_gimbal_preview.cpp` | 崩的就是它;另加 `/status` 的 `dropped`/`reopens`/`badjpeg` 字段 + 网页面板「采集健康度」+ `imencode` 保护 |
+| `edgevision/gateway/edgevision_gateway.cpp` | ⚠️ **最重要**:`edgevision.service` 7×24 常驻的 9000 网关,同一 bug 同样的设备/格式,只是没崩过 |
+| `edgevision/gateway/edgevision_preview_real.cpp` | 8080 老预览,同一裸模式 |
+| `edgevision/pipeline/edgevision_dashboard_main.cpp` | 8090 看板当前跑 mp4 不吃摄像头,但 `--cam` 一开就是同一颗雷,先挡上 |
 
 **关键实现细节**:`cam_read()` 里**先 `dst.release()`**。`VideoCapture::read()` 失败时不改输出 Mat,
 不清空会让上一帧冒充新帧 → "画面冻结但帧率还在涨",比崩溃更难查。
 
 **验收**:
-- 离线 harness `esp32_gimbal/host/test_cam_read_harness.cpp`(stub `cv::VideoCapture`,
+- 离线 harness `edgeagent/gimbal/host/test_cam_read_harness.cpp`(stub `cv::VideoCapture`,
   编程注入坏帧)6 条断言全过:异常不逃逸 / 计数准 / 坏帧后 `dst` 清空 /
   连续 8 帧触发重开 / 每 60 帧偶发 1 次不误触发重开 / 预热断帧不崩
   ```bash
-  cd esp32_gimbal/host
+  cd edgeagent/gimbal/host
   g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/tcrh test_cam_read_harness.cpp && /tmp/tcrh
   ```
 - 4 个源文件 `g++ -fsyntax-only -std=c++17 -Wall -Wextra` 零 error、无新增告警
@@ -1119,7 +1175,7 @@ Aborted
 4. 模型不缺智商,缺**可观测性** —— 先被判 49°C「永久损坏风险」,补 75°C 常识后又拿它去否定守护的真实告警(守护阈值 20°C)。两次都不是幻觉,是它没法知道"当前生效阈值到底是多少"
 5. **MPP 硬编走通了,但我把它从路线图划掉** —— 负结论也是结论
 
-### 红线(绝对不能说出口)
+### 当时的投递红线（未部署实验需单独说明，见 §2.26、§2.27）
 端到端 18ms / 三核 150+ FPS / 功耗 9.5W / DMA-BUF 零拷贝 / RGA 硬件 CSC /
 RTSP-H.264 硬解 / 4 路 1080P / ByteTrack 进 C++ / 余弦 0.9965 当精度
 
@@ -1140,7 +1196,7 @@ RTSP-H.264 硬解 / 4 路 1080P / ByteTrack 进 C++ / 余弦 0.9965 当精度
 - **改了什么**：`demo/` 三处看板与启动脚本的落款（原来带学校名与姓名）→ 只留 `ccr1009`；
   `docs/archive/` 里的教育背景、地缘优势、专利申请人/发明人、专业代码与届别；
   `docs/CURRENT_STATUS.md` 与 `docs/workspace/AGENTS.md` 里的简历路径与自我介绍；
-  以及 `esp32_gimbal/`、`lab/tests/` 里 12 处 `C:\Users\<本机用户名>` 硬编码路径
+  以及 `edgeagent/gimbal/`、`edgeagent/tests/` 里 12 处 `C:\Users\<本机用户名>` 硬编码路径
   （能反推本机账户，脚本里已改 `$env:USERPROFILE`）。
 - **新增机器检查**：`scripts/check_secrets.sh` 增加 **`IDENTITY_RULES` 7 条**（学校、姓名、
   籍贯、导师单位、专业代码/届别、本机用户目录），与凭据规则分开扫 —— `docs/archive/` 的

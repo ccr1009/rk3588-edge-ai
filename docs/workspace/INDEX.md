@@ -98,7 +98,7 @@ git clone git@github.com:ccr1009/EdgeVision-Pro.git rk3588-edge-ai
 cp rk3588-edge-ai/docs/workspace/*.md .
 cp -r rk3588-edge-ai/tools ./_tools
 
-# 3. 板端代码：本仓库 lab/ learn/ 就是全部源码，按各 README 部署
+# 3. 板端代码：本仓库 edgevision/、edgeagent/ 及 common/ 是两条主线，按各 README 部署
 ```
 
 **没有备份、需要重新获取的东西**：

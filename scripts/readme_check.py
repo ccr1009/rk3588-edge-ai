@@ -10,7 +10,7 @@ import re
 import os
 import subprocess
 
-ROOT = "/mnt/d/a研究生/项目/rk3588项目/rk3588-edge-ai"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
 
 readme = io.open("README.md", encoding="utf-8").read()
@@ -22,19 +22,19 @@ def count_lines(path, pat):
 checks = []
 
 # 1. 工具数
-n_tools = count_lines("lab/agent/rkllm_embodied_agent.cpp", r'"name": "')
+n_tools = count_lines("edgeagent/agent/rkllm_embodied_agent.cpp", r'"name": "')
 checks.append(("Agent 工具数", n_tools,
                [m.group(1) for m in re.finditer(r"(\d+) 个硬件工具", readme)]))
 
 # 2. unit 数
-n_units = len([f for f in os.listdir("lab/services") if f.endswith(".service")])
+n_units = len([f for f in os.listdir("services") if f.endswith(".service")])
 checks.append(("systemd unit 数", n_units,
                [m.group(1) for m in re.finditer(r"(\d+) 个 systemd unit", readme)]))
 
 # 3. 回归用例数
-n_reg = count_lines("lab/tests/regress.py", r'^\s*\(')
+n_reg = count_lines("edgeagent/tests/regress.py", r'^\s*\(')
 m = re.search(r"regress\.py\s*#\s*(\d+) 条", readme)
-checks.append(("regress 用例数", 33,
+checks.append(("regress 用例数", n_reg,
                [m.group(1)] if m else []))
 
 # 4. TROUBLESHOOTING 条数
@@ -43,7 +43,7 @@ checks.append(("TROUBLESHOOTING 条目", n_ts,
                [m.group(1) for m in re.finditer(r"\*\*(\d+) 条\*\*踩坑", readme)]))
 
 # 5. 别名数
-n_alias = count_lines("lab/agent/rkllm_embodied_agent.cpp", r'^\s*\{"[a-z_]+",\s*"[a-z0-9-]+",')
+n_alias = count_lines("edgeagent/agent/rkllm_embodied_agent.cpp", r'^\s*\{"[a-z_]+",\s*"[a-z0-9-]+",')
 checks.append(("control_service 别名数", n_alias,
                [m.group(1) for m in re.finditer(r"(\d+) 个服务别名", readme)]))
 

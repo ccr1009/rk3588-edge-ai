@@ -63,10 +63,10 @@
 
 | 位置 | 内容 | 在改造中的角色 |
 |---|---|---|
-| `deploy/cpp/include/rknn_engine_dfl_free.h` | `init / init_from_memory / run_inference(rgb,w,h,vector<Detection>&)` | **npud 唯一需要封装的接口** |
-| `deploy/cpp/src/rknn_engine_dfl_free.cpp` | 实现 + 3 核绑定 | 原样拷进 npud |
-| `lab/vision/edgevision_gateway.cpp` | 模型预加载到内存、3 worker 各建 context、有界队列、定长 248B TCP 帧 | 客户端改造对象 |
-| `deploy/cpp/src/edgevision_dashboard_main.cpp` | `RKNNEngineDflFree npu` 单实例 | 客户端改造对象 |
+| `edgevision/inference/rknn_engine_dfl_free.h` | `init / init_from_memory / run_inference(rgb,w,h,vector<Detection>&)` | **npud 唯一需要封装的接口** |
+| `edgevision/inference/rknn_engine_dfl_free.cpp` | 实现 + 3 核绑定 | 原样拷进 npud |
+| `edgevision/gateway/edgevision_gateway.cpp` | 模型预加载到内存、3 worker 各建 context、有界队列、定长 248B TCP 帧 | 客户端改造对象 |
+| `edgevision/pipeline/edgevision_dashboard_main.cpp` | `RKNNEngineDflFree npu` 单实例 | 客户端改造对象 |
 | `data/models/yolov8n_dflfree_rk3588_i8.rknn` | 同一个模型，两处重复加载 | 收敛到 npud 只加载一次 |
 
 **关键结论：推理接口已经统一，不需要重构算法层。** 改造是纯系统层工作。
@@ -100,7 +100,7 @@
 
 **目标**：让网关从"自己加载模型"变成"向 npud 要结果"。**先跑通，不优化。**
 
-#### 1.1 接口设计（`deploy/cpp/include/npud.h`）
+#### 1.1 接口设计（`edgevision/include/npud.h`）
 
 公共头，daemon 和客户端都 include。
 

@@ -4,10 +4,10 @@
 # 为什么要有这个脚本（2026-11-19）：
 #   项目里原本唯一被文档当作"一键全量自测"的是 scripts/run_all_tests.sh，
 #   但它打的全是 2026-09 的早期 Python 原型（track/ tests/ convert/ simulate/），
-#   而项目主线 lab/agent、lab/vision、lab/voice —— 面试要讲的东西 —— **零覆盖**。
+#   而项目主线 edgeagent/agent、edgevision/gateway、edgeagent/voice —— 面试要讲的东西 —— **零覆盖**。
 #   等于每天认真检查一栋已经搬空的楼。
 #
-#   真正有价值的是 lab/tests/ 的那十几个用例，但它们都要连板子、要 NPU、
+#   真正有价值的是 edgeagent/tests/ 的那十几个用例，但它们都要连板子、要 NPU、
 #   要独占麦克风和摄像头。于是"改完代码先验一下"这件事就没有低成本入口了。
 #
 #   这个脚本补的就是那个低成本入口：全部在 PC 上跑，几十秒出结果，
@@ -26,6 +26,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT" || { echo "✗ 无法进入仓库根目录"; exit 2; }
 
+PYTHON="${PYTHON:-python3}"
+"$PYTHON" -V >/dev/null 2>&1 || PYTHON=python
 VERBOSE=0
 [ "${1:-}" = "--verbose" ] && VERBOSE=1
 
@@ -74,7 +76,7 @@ fi
 # 它证明的是「口径没算错」，不证明「各副本仍一致」—— 后者靠人改的时候对一眼。
 echo ""
 echo "[2] 248B 协议口径复核"
-python3 - <<'PY' 2>/dev/null && pass "结构尺寸符合 248B 口径（BBox=24 / Header=8 / 整帧=248）" || fail "协议尺寸不符"
+"$PYTHON" - <<'PY' 2>/dev/null && pass "结构尺寸符合 248B 口径（BBox=24 / Header=8 / 整帧=248）" || fail "协议尺寸不符"
 import struct, sys
 box = struct.Struct("<ifffff")      # int32 + 5*float = 24B
 hdr = struct.Struct("<II")          # 2*uint32     = 8B
@@ -87,24 +89,23 @@ PY
 # ---------------------------------------------------------------------------
 echo ""
 echo "[3] Python 语法"
-py_files=$(git ls-files '*.py' | grep -v -E '^(data/|3rdparty/)' || true)
-py_count=$(printf '%s\n' "$py_files" | grep -c . || true)
-if [ "$py_count" = "0" ]; then
-    skip "没有 Python 文件"
+if py_count=$("$PYTHON" - <<'PY'
+from pathlib import Path
+import subprocess
+paths = subprocess.check_output([
+    "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "*.py"
+]).decode("utf-8").split("\0")
+checked = 0
+for name in paths:
+    if name and Path(name).is_file() and not name.startswith(("data/", "3rdparty/")):
+        compile(Path(name).read_bytes(), name, "exec")
+        checked += 1
+print(checked)
+PY
+); then
+    pass "$py_count 个 .py 语法全部通过"
 else
-    py_bad=0
-    while IFS= read -r f; do
-        [ -z "$f" ] && continue
-        [ -f "$f" ] || continue
-        python3 -m py_compile "$f" 2>/dev/null || { py_bad=$((py_bad+1)); [ "$VERBOSE" = "1" ] && echo "      语法错误: $f"; }
-    done <<< "$py_files"
-    if [ "$py_bad" = "0" ]; then
-        pass "$py_count 个 .py 语法全部通过"
-    else
-        fail "$py_bad / $py_count 个 .py 有语法错误"
-    fi
-    # 清理 py_compile 产物
-    find . -name '__pycache__' -type d -not -path './.git/*' -exec rm -rf {} + 2>/dev/null || true
+    fail "Python 文件语法检查失败"
 fi
 
 # ---------------------------------------------------------------------------
@@ -112,12 +113,13 @@ fi
 # ---------------------------------------------------------------------------
 echo ""
 echo "[4] Shell 语法"
-sh_files=$(git ls-files '*.sh' || true)
-sh_count=$(printf '%s\n' "$sh_files" | grep -c . || true)
+sh_files=$(git -c core.quotepath=false ls-files --cached --others --exclude-standard '*.sh' || true)
+sh_count=0
 sh_bad=0
 while IFS= read -r f; do
     [ -z "$f" ] && continue
     [ -f "$f" ] || continue
+    sh_count=$((sh_count+1))
     bash -n "$f" 2>/dev/null || { sh_bad=$((sh_bad+1)); [ "$VERBOSE" = "1" ] && echo "      语法错误: $f"; }
 done <<< "$sh_files"
 if [ "$sh_bad" = "0" ]; then
@@ -131,13 +133,13 @@ fi
 # ---------------------------------------------------------------------------
 echo ""
 echo "[5] systemd unit 与 control_service 别名一致性"
-# control_service 的 kServices[] 里每个 unit 都必须在 lab/services/ 里存在，
+# control_service 的 kServices[] 里每个 unit 都必须在 services/ 里存在，
 # 否则 clone 下来装不全，Agent 调用会失败。
 missing=""
 for u in edgevision edgevision-dashboard edgevision-dashboard-cam \
          edgevision-patrol edgevision-preview voice-gateway tts-daemon \
          gimbal-tracker gimbal-bridge; do
-    [ -f "lab/services/$u.service" ] || missing="$missing $u"
+    [ -f "services/$u.service" ] || missing="$missing $u"
 done
 if [ -z "$missing" ]; then
     pass "9 个 unit 全部存在（含 9000 网关 edgevision.service 与云台两个）"
@@ -150,11 +152,11 @@ fi
 # ---------------------------------------------------------------------------
 echo ""
 echo "[6] 文档服务数量口径"
-actual_unit=$(ls lab/services/*.service 2>/dev/null | wc -l | tr -d ' ')
+actual_unit=$(ls services/*.service 2>/dev/null | wc -l | tr -d ' ')
 # 只数 kServices[] 这张表。文件里另有一张关键词->unit 名的表
 # （{"edgevision", "推流网关"} 这种），它不是对外的服务别名，
 # 一起数会把 7 算成 8，误报「README 写 7 实 8」。
-actual_alias=$(sed -n '/^static const ServiceEntry kServices/,/^};/p' lab/agent/rkllm_embodied_agent.cpp \
+actual_alias=$(sed -n '/^static const ServiceEntry kServices/,/^};/p' edgeagent/agent/rkllm_embodied_agent.cpp \
     | grep -cE '^\s*\{"[a-z_]+",\s*"' || echo 0)
 doc_bad=""
 
@@ -201,8 +203,8 @@ if [ "$FAILED" -eq 0 ]; then
     echo "=================================================================="
     echo ""
     echo "注意：本脚本只覆盖「不依赖硬件」的检查。"
-    echo "      板端回归（Agent 12 用例 / regress 33 条）仍需："
-    echo "        ./scripts/run_board_tests.sh"
+    echo "      板端回归入口见 edgeagent/README.md"
+    echo "        regress.py / explore.py / loop_check.sh / test_e2e.sh"
     exit 0
 else
     printf ' \033[31m%d / %d 项失败\033[0m\n' "$FAILED" "$CHECKS"

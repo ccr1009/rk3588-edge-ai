@@ -12,6 +12,7 @@ import time
 import cv2
 import numpy as np
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "python"))
 from pipeline.backend.onnx_backend import ONNXRuntimeBackend
 from pipeline.bev_pipeline import BEVPerceptionPipeline
 

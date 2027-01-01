@@ -8,7 +8,7 @@
 > | 本文档声称 | 代码里的真实情况 |
 > |---|---|
 > | H.264/H.265 硬解、RTSP 输入 | 只实现了 **MJPEG 硬解**，**没有 RTSP** |
-> | RGA 硬件格式转换 + 缩放 | 是 **CPU 侧 CSC**（O3 编后 33.58 ms），`rga_hardware_transform()` 只改了个 bool，`deploy/cpp/include/zero_copy_pipeline.hpp` 已标注**废弃** |
+> | RGA 硬件格式转换 + 缩放 | 是 **CPU 侧 CSC**（O3 编后 33.58 ms），`rga_hardware_transform()` 只改了个 bool，`edgevision/pipeline/zero_copy_pipeline.hpp` 已标注**废弃** |
 > | `rknn_inputs_set(RKNN_TENSOR_MEMORY_DMA_BUF)` 零拷贝 | 全仓库无 DMA-BUF 代码，实际走的是普通内存拷贝 |
 > | MPP Encoder 推流 `< 80ms` | MPP 硬编已实现但实测**比软编慢 1.07~1.88×**，已判定不用；**无 RTSP/WebRTC** |
 > | ByteTrack 在网关链路 | 只有 `track/` 下的 **Python 仿真**，C++ 网关里没有 |

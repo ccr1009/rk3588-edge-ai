@@ -2,7 +2,7 @@
 # 完整度自查：项目现在的真实状态
 # 不做假设，每一行都是查出来的
 set -u
-cd /d/a研究生/项目/rk3588项目/rk3588-edge-ai 2>/dev/null || cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")/.." || exit 1
 
 echo "================================================================"
 echo " 项目完整度自查"
@@ -17,9 +17,9 @@ echo
 
 echo "【2】代码 vs 文档 时间戳（文档比代码旧 = 可能没同步）"
 echo "  最新代码:"
-for f in lab/agent/rkllm_embodied_agent.cpp lab/voice/voice_gateway.cpp \
-         esp32_gimbal/host/w4_edgevision_gimbal_preview.cpp \
-         deploy/cpp/src/postprocess_dfl_free.cpp lab/services/voice-gateway.service; do
+for f in edgeagent/agent/rkllm_embodied_agent.cpp edgeagent/voice/voice_gateway.cpp \
+         edgeagent/gimbal/host/w4_edgevision_gimbal_preview.cpp \
+         edgevision/inference/postprocess_dfl_free.cpp services/voice-gateway.service; do
     [ -f "$f" ] && printf "    %-52s %s\n" "$f" "$(date -r "$f" '+%m-%d %H:%M')"
 done
 echo "  最新文档:"
@@ -31,8 +31,8 @@ done
 echo
 
 echo "【3】数字一致性（文档说的 vs 代码实际的）"
-TOOLS=$(grep -c '"name": "' lab/agent/rkllm_embodied_agent.cpp)
-UNITS=$(ls lab/services/*.service 2>/dev/null | wc -l)
+TOOLS=$(grep -c '"name": "' edgeagent/agent/rkllm_embodied_agent.cpp)
+UNITS=$(ls services/*.service 2>/dev/null | wc -l)
 echo "  Agent 工具数:    代码 $TOOLS"
 grep -ho "个硬件工具" docs/*.md docs/tech_notes/*.md 2>/dev/null | head -3 | sed 's/^/    文档: /'
 echo "  systemd unit 数:  实际 $UNITS"

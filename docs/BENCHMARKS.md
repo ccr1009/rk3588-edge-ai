@@ -1,5 +1,9 @@
 # rk3588-edge-ai: 性能基准与精度评估报告
 
+> **2027-01-01 目录迁移**　[新旧路径对照](../PROJECT_STRUCTURE.md)。当前源码的构建和实机回归见 [EdgeVision](../edgevision/README.md) 与 [EdgeAgent](../edgeagent/README.md)。历史命令中的板端绝对路径及归档提交沿用当时布局。本轮未重测板端性能。
+>
+> 本地逻辑检查通过。`python -m unittest discover -s edgevision/tests` 运行 4 项评估测试。在 `examples/python/` 下运行 `python -m unittest track.test_tracker` 和 `python -m unittest discover -s tests`，分别通过 3、6 项。`python edgeagent/gimbal/host/test_loopback.py` 通过 35 项协议与控制逻辑自测。上述测试未连接硬件。
+
 > **重要声明**：
 > 本项目严格遵循工程求真原则，所有数字都标注了**测量边界**（测的到底是什么）。
 > - **x86 PC 段**（第 1、2.1 节）：ONNXRuntime CPU 端的参考值，**不是** NPU 数据；
@@ -78,7 +82,7 @@
 > **不含**视频解码、RGA 缩放、后处理 NMS 与画面绘制；**不是**端到端视频链路延迟。
 > 这段链路才是 2.1 节 x86 端 53.69 ms 的口径，两者**不可直接对比**。
 
-测量工具（本次新增，源码在 `deploy/cpp/bench/`）：
+测量工具（本次新增，源码在 `edgevision/benchmark/`）：
 
 ```bash
 # 板端原生编译（不要交叉编译）
@@ -176,7 +180,7 @@ Transpose + Softmax + Reshape，单独吃掉 18.44 ms（49%），比整个 backb
 | 步骤 | 产物 | 验证方式 | 结果 |
 | :--- | :--- | :--- | :--- |
 | ONNX 图手术砍 DFL 头 | `data/models/yolov8n_dflfree.onnx` | 节点 262 → 228；numpy 参考解码 vs 原模型输出逐元素对比 | box **max\|Δ\|=0.000122 px**，cls **max\|Δ\|=0**（float32 精度极限） |
-| C++ 侧 DFL 解码器 | `deploy/cpp/src/postprocess_dfl_free.cpp` | 板端 g++ 编译，对比 numpy 参考结果 | 坐标 **max\|Δ\|=6.1e-05 px**，框数/类别完全一致 |
+| C++ 侧 DFL 解码器 | `edgevision/inference/postprocess_dfl_free.cpp` | 板端 g++ 编译，对比 numpy 参考结果 | 坐标 **max\|Δ\|=6.1e-05 px**，框数/类别完全一致 |
 | 解码性能优化 | 同上 | 板端 20 次平均 | 3.19 ms → **1.79 ms/帧**（类别外循环改善 cache 命中，1.78x） |
 
 **切点定义**（关键，换模型版本要对齐）：
@@ -282,7 +286,7 @@ rknn_toolkit2-2.3.0-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl
 ### 2.4 量化掉点：COCO128 上的真 mAP@0.5（2026-10-21）
 
 > **这一节是为了替换一个不存在的指标。** 简历 v10 曾写「自建 500 张实景验证集上 mAP@0.5 掉点 <0.8%」，
-> 但项目里既没有标注文件、也没有 mAP 计算代码（`simulate/simulator_eval.py` 只算余弦/MaxAE/MAE/IoU），
+> 但项目里既没有标注文件、也没有 mAP 计算代码（`models/simulate/simulator_eval.py` 只算余弦/MaxAE/MAE/IoU），
 > 本节把这件事**真正做出来**，用公开带标注数据集，随时可复现。
 
 #### 2.4.1 评估口径
@@ -295,7 +299,7 @@ rknn_toolkit2-2.3.0-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl
 | 推理阈值 | conf=0.01（mAP 需保留低分预测）、NMS IoU=0.45、class-aware |
 | AP 口径 | COCO 101 点插值，IoU 阈值 0.5 |
 
-两侧口径**完全一致**：PC 用 `convert/eval_map.py`，板端用 `deploy/cpp/bench/eval_dump.cpp`
+两侧口径**完全一致**：PC 用 `models/convert/eval_map.py`，板端用 `edgevision/benchmark/eval_dump.cpp`
 导出预测 txt，再回到同一个脚本算 mAP（同一个 GT、同一个 AP 实现）。
 
 #### 2.4.2 结果
@@ -325,7 +329,7 @@ rknn_toolkit2-2.3.0-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl
 
 ```bash
 # PC 侧：FP32 基准
-python convert/eval_map.py --model data/models/yolov8n_dflfree.onnx --out data/fp32_preds.txt
+python models/convert/eval_map.py --model data/models/yolov8n_dflfree.onnx --out data/fp32_preds.txt
 
 # 板端：INT8 导出预测（要先把 data/coco128/images/train2017 传上去）
 g++ -O2 -std=c++17 eval_dump.cpp postprocess_dfl_free.cpp \
@@ -335,7 +339,7 @@ g++ -O2 -std=c++17 eval_dump.cpp postprocess_dfl_free.cpp \
             /root/edgevision/data/coco128/images/train2017 > int8_preds.txt
 
 # 回到 PC 用同一份 GT 计算
-python convert/eval_map.py --preds data/int8_preds.txt
+python models/convert/eval_map.py --preds data/int8_preds.txt
 ```
 
 
@@ -545,8 +549,8 @@ v4l2-ctl -d /dev/video81 --get-parm
 
 | 文件 | 行号 | 设了什么 |
 | :--- | :--- | :--- |
-| `lab/vision/edgevision_gateway.cpp` | 133-134 | 只设 FOURCC + 分辨率 |
-| `lab/vision/edgevision_preview_real.cpp` | 259-260 | 只设 FOURCC + 分辨率 |
+| `edgevision/gateway/edgevision_gateway.cpp` | 133-134 | 只设 FOURCC + 分辨率 |
+| `edgevision/gateway/edgevision_preview_real.cpp` | 259-260 | 只设 FOURCC + 分辨率 |
 | `lab/drafts/bench_cam_fps.cpp` | 11-13 | 只设 FOURCC + 分辨率 |
 
 `bench_cam_fps.cpp:15` 的 `printf("驱动报告的 FPS")` 读的是**协商后的当前值 20**，
@@ -774,7 +778,7 @@ CXX_FLAGS = -std=gnu++17                      ← 没有任何 -O 标志，等�
 **后果**：项目此前记录的全部 CPU 侧耗时（MJPG 软解 7.76 ms、letterbox、DFL 解码 3.09 ms、
 CSC 51~65 ms）都是在**无优化构建**下测出来的，是悲观值。
 
-#### 2.8.2 改动（`rk3588-edge-ai/deploy/cpp/CMakeLists.txt`，222 行）
+#### 2.8.2 改动（`rk3588-edge-ai/edgevision/CMakeLists.txt`，222 行）
 
 | 行号 | 改动 |
 | :--- | :--- |
@@ -1025,8 +1029,8 @@ g++ -O2 -std=c++17 bench_jpeg_encoder.cpp ../src/mpp_jpeg_encoder.cpp \
 cat /proc/interrupts | grep jpege
 ```
 
-**代码位置**：`deploy/cpp/{include/mpp_jpeg_encoder.h, src/mpp_jpeg_encoder.cpp, bench/bench_jpeg_encoder.cpp}`，
-完整证据 `deploy/cpp/bench/mpp_jpeg_encoder_evidence.md`。
+**代码位置**：`edgevision/{include/mpp_jpeg_encoder.h, src/mpp_jpeg_encoder.cpp, bench/bench_jpeg_encoder.cpp}`，
+完整证据 `edgevision/benchmark/mpp_jpeg_encoder_evidence.md`。
 
 ---
 
@@ -1165,9 +1169,9 @@ EDGEVISION_BOARD_HOST=<board-ip> python scripts/verify_bev_dashboard.py \
 ```
 
 **代码位置**：
-`deploy/cpp/src/edgevision_dashboard_main.cpp`（主程序，783 行）、
-`deploy/cpp/include/bev_render.hpp`（共享渲染层，header-only）、
-`deploy/cpp/web/dashboard.html`（前端，1270 行，零外链）、
+`edgevision/pipeline/edgevision_dashboard_main.cpp`（主程序，783 行）、
+`edgevision/pipeline/bev_render.hpp`（共享渲染层，header-only）、
+`edgevision/web/dashboard.html`（前端，1270 行，零外链）、
 `scripts/verify_bev_dashboard.py`（验收脚本，969 行，纯标准库）。
 
 ---
@@ -1224,7 +1228,7 @@ EDGEVISION_BOARD_HOST=<board-ip> python scripts/verify_bev_dashboard.py \
 | 方式 | 15 字一句 | 拆解 |
 |---|---:|---|
 | `fork/exec` 一次性进程 | **≈ 5.5 s** | 3.70 s 加载 + 1.8 s 合成 |
-| `lab/voice/tts_daemon.cpp` 常驻（AF_UNIX） | **≈ 1.8 s** | 只剩合成时间 |
+| `edgeagent/voice/tts_daemon.cpp` 常驻（AF_UNIX） | **≈ 1.8 s** | 只剩合成时间 |
 
 **3.70 s 是与文本长度无关的纯 CPU 开销（热页缓存下同样 3.70 s，不是磁盘 IO）** →
 常驻化收益 **3.06×**。`voice_gateway.cpp` 优先走 daemon，不可用时才降级回 `fork/exec`。
@@ -1329,7 +1333,7 @@ EDGEVISION_BOARD_HOST=<board-ip> python scripts/verify_bev_dashboard.py \
    RTF 0.023 与 0.564 的**量级结论可信**（与实时差 40× / 差 1.8×），但**精确到小数点后的比较不可信**。
 
 **复现**：见 `docs/tech_notes/VOICE_ASR_PLAN.md` 第 6 节（含全部命令与真机输出）。
-代码：`lab/voice/tts_daemon.cpp`（常驻 TTS）、`lab/voice/voice_gateway.cpp`（编排网关）、`lab/voice/voice_start.sh`（启停）。
+代码：`edgeagent/voice/tts_daemon.cpp`（常驻 TTS）、`edgeagent/voice/voice_gateway.cpp`（编排网关）、`edgeagent/voice/voice_start.sh`（启停）。
 
 ---
 
@@ -1399,7 +1403,7 @@ EDGEVISION_BOARD_HOST=<board-ip> python scripts/verify_bev_dashboard.py \
 ```powershell
 # PC 侧(Windows)
 $py = "C:\Users\<user>\.espressif\python_env\idf6.0_py3.13_env\Scripts\python.exe"
-$host = "D:\a研究生\项目\rk3588项目\rk3588-edge-ai\esp32_gimbal\host"
+$host = "D:\a研究生\项目\rk3588项目\rk3588-edge-ai\edgeagent/gimbal\host"
 
 # 1) 按 VID/PID 自动找 COM 口(双 Type-C 板不用猜)
 & $py "$host\esp32_find.py"
@@ -1414,7 +1418,7 @@ $host = "D:\a研究生\项目\rk3588项目\rk3588-edge-ai\esp32_gimbal\host"
 & $py "$host\sweep.py" --port COM5 --pin 14 --axis pan --seconds 18
 ```
 
-固件源码:`esp32_gimbal/main/gimbal_main.c`(`R`/`N`/`A`/`V`/`W`/`D` 均为诊断命令)。
+固件源码:`edgeagent/firmware/main/gimbal_main.c`(`R`/`N`/`A`/`V`/`W`/`D` 均为诊断命令)。
 坑的完整排查链路见 `TROUBLESHOOTING.md` **第 50 条**。
 
 ---
@@ -1524,7 +1528,7 @@ if dx == 0.0 and dy == 0.0:
 
 ```powershell
 $py = "C:\Users\<user>\.espressif\python_env\idf6.0_py3.13_env\Scripts\python.exe"
-$h  = "D:\a研究生\项目\rk3588项目\rk3588-edge-ai\esp32_gimbal\host"
+$h  = "D:\a研究生\项目\rk3588项目\rk3588-edge-ai\edgeagent/gimbal\host"
 
 # 闭环现场验收（自动给判据，不用肉眼看滚屏）
 & $py "$h\verify_closed_loop.py" --port COM6 --host <board-ip> --seconds 20 --mode absolute
@@ -1550,7 +1554,7 @@ $h  = "D:\a研究生\项目\rk3588项目\rk3588-edge-ai\esp32_gimbal\host"
 
 **提高预览帧率后的复测**。发布目标调到每路 20 FPS，HTTP 使用持久连接。客户端带上上一张图的标识，画面尚未更新时服务端返回 304。电脑以约 25 ms 的请求节拍并行读取两路，在约 5 秒内每路各实收 98 张不同 JPEG，分别为 **19.50 和 19.49 张新图/秒**。同期板端滚动日志显示两路检测均约 **30 FPS**。接收速度来自 HTTP 客户端，浏览器实际绘制速率未单独计时。
 
-将 `lab/vision/edgevision_dual_preview.py` 放在已编译的 `edgevision_dual_camera` 旁边。板端执行：
+将 `edgevision/gateway/edgevision_dual_preview.py` 放在已编译的 `edgevision_dual_camera` 旁边。板端执行：
 
 ~~~bash
 python3 edgevision_dual_preview.py --rotate-81 --fps 20
@@ -1562,7 +1566,7 @@ python3 edgevision_dual_preview.py --rotate-81 --fps 20
 ssh -NT -L 8091:127.0.0.1:8091 'root@<board-ip>'
 ~~~
 
-**板端复现**。将 `lab/vision/edgevision_dual_camera.cpp` 上传到板端 `/root/dual-camera/`，并在该目录中运行：
+**板端复现**。将 `edgevision/gateway/edgevision_dual_camera.cpp` 上传到板端 `/root/dual-camera/`，并在该目录中运行：
 
 ~~~bash
 cpp=/root/edgevision/deploy/cpp
@@ -1615,7 +1619,7 @@ g++ -O2 -std=c++17 -Wall -Wextra -pthread -DENABLE_RKNN \
 纯函数，无 OpenCV/RKNN 依赖，PC 与板端编译同一份实现（避免"测试抄一份公式"）：
 
 ```bash
-cd esp32_gimbal/host
+cd edgeagent/gimbal/host
 g++ -O2 -std=c++17 -Wall -Wextra -I. -o test_target_select test_target_select.cpp
 ./test_target_select      # 43 项，0 = 全过
 ```
@@ -1678,7 +1682,7 @@ g++ -O2 -std=c++17 -Wall -Wextra -I. -o test_target_select test_target_select.cp
 「云台现在在追什么」 →「云台现在追的是手机这一类。画面里现在有手机，pan -1.20 度、tilt -16.70 度。」
 ```
 
-**入口**：`esp32_gimbal/host/phone_check.py`（板端 `/root/phone_check.py`）。
+**入口**：`edgeagent/gimbal/host/phone_check.py`（板端 `/root/phone_check.py`）。
 它同时采 9000 的检出流与 8080 的角度，把"检出"和"云台动没动"放在同一条时间线上判定 ——
 因为舵机会因"丢目标回位"和"限位钳位"而转动，**"它转了"不等于"它在追手机"**。
 
@@ -2155,7 +2159,7 @@ t=21.24s  第 5 段 / 整轮结束
 修法：
 - 声卡按**卡名**查编号（`awk '/rockchipes8388/'`），不写死 `-c 2`
 - 整条命令加 `-` 前缀（尽力而为的硬件初始化，失败不该拦住启动）
-- 逻辑搬进独立脚本 `lab/services/vgw_mixer_init.sh`
+- 逻辑搬进独立脚本 `services/vgw_mixer_init.sh`
   （systemd unit 会先做一遍自己的转义，内联 awk 的引号几乎必踩）
 
 ##### ② 扬声器/麦克风设备号全错
@@ -2250,24 +2254,24 @@ journalctl -u voice-gateway -n 20 | grep -E "就绪|监听"
 
 | 套件 | 条数 | 覆盖 | 耗时 |
 | :--- | ---: | :--- | ---: |
-| `lab/tests/test_class_route.cpp` | 134 | 云台意图路由 | < 0.1 s |
-| `lab/tests/test_guard.cpp` | 23 | 只读咨询 + 写操作签名 | < 0.1 s |
-| `lab/tests/test_routing.cpp` | 50 | ASR 纠错表 + 纠错前后对比 | < 0.1 s |
-| `lab/tests/test_closing.cpp` | 25 | 「关闭 X」全部说法 | < 0.1 s |
+| `edgeagent/tests/test_class_route.cpp` | 134 | 云台意图路由 | < 0.1 s |
+| `edgeagent/tests/test_guard.cpp` | 23 | 只读咨询 + 写操作签名 | < 0.1 s |
+| `edgeagent/tests/test_routing.cpp` | 50 | ASR 纠错表 + 纠错前后对比 | < 0.1 s |
+| `edgeagent/tests/test_closing.cpp` | 25 | 「关闭 X」全部说法 | < 0.1 s |
 | **合计** | **232** | | **< 0.5 s** |
 
 **复现**：
 
 ```bash
 # 板端或 PC 均可（纯函数，不需要 NPU/模型）
-cd /root/rkllm_deploy      # 板上；PC 用 lab/agent 的路径
+cd /root/rkllm_deploy      # 板上；PC 用 edgeagent/agent 的路径
 for t in test_class_route test_guard test_routing test_closing; do
     g++ -O2 -std=c++17 -I. -o /tmp/$t /path/to/$t.cpp && /tmp/$t | tail -2
 done
 #   → 全部通过：134/134, 23/23, 50/50, 25/25
 ```
 
-**路由探针**（`lab/tests/probe_route.cpp`）：把一句话的五层判据并排打出来，
+**路由探针**（`edgeagent/tests/probe_route.cpp`）：把一句话的五层判据并排打出来，
 用于「说了没反应」的快速定位 —— 不用起模型。
 
 ```
@@ -2296,6 +2300,253 @@ done
 下一轮换个说法还会错。真正的解法是把 2B 模型当意图分类器
 （输出结构化 intent，代码执行），而不是让它直接调工具。目前没做。
 
+### 2.22 8090 MP4 看板与 C++ MOT 第一阶段（2026-12-12）
+
+原版为 `a77be72`，新版为本地 `feature/cpp-mot-tracking` 默认配置。均未在看板中运行跟踪器。
+[阶段报告和复现步骤](tech_notes/CPP_MOT_PHASE1.md)。下表不能与 §2.10 的带负载、200 次采样直接比较。
+
+**条件**　RK3588 / Debian 11，GCC 10.2.1，OpenCV 4.5.1，Release `-O3 -DNDEBUG -mcpu=cortex-a76.cortex-a55`。
+未绑核，performance，policy0/4/6 采样为 1800/2304/2304 MHz。开始与结束时项目服务均未运行。
+原版先跑三轮，再跑新版三轮。每次启动同一视频，1920×1080、30 FPS、267 帧循环，640×640 推理，
+1280×720 JPEG q80，保留源帧率节流。独立网络空间 18090，单个板内 Python 客户端轮询 stats，无拉流。
+
+- 视频 `data/videos/highway_traffic.mp4` SHA-256 `2bff1074743fe24bf1fb9e9d9490103b0ede6dd079d8ba06b4b7dfb154451259`
+- 模型 `data/models/yolov8n_dflfree_rk3588_i8.rknn` SHA-256 `b980b3dbf43855ec42b245ceb1c73a7f6d3cfcb8935832f99da7d593bb80f1de`
+- 两者在 PC 和板上哈希一致。使用工程自带的 `librknnrt.so` 和板上已有的 `third_party/mpp`。
+
+| 版本 / 轮 | 延迟样本 | 有效 FPS | total p50 / p95 (ms) | decode p50 (ms) | 进程 CPU % | 峰值 RSS MiB | 起止温度 °C |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 原版 1 | 1500 | 26.706 | 37.78 / 40.75 | 0.71 | 157.0 | 170.59 | 36.1 → 37.9 |
+| 原版 2 | 1499 | 26.530 | 37.95 / 40.75 | 0.70 | 161.8 | 171.38 | 37.9 → 37.9 |
+| 原版 3 | 1500 | 27.250 | 35.75 / 40.70 | 0.70 | 153.9 | 170.16 | 38.8 → 38.8 |
+| 新版 1 | 1500 | 26.835 | 37.90 / 39.23 | 0.70 | 154.0 | 171.47 | 39.8 → 40.7 |
+| 新版 2 | 1499 | 26.842 | 37.85 / 38.56 | 0.70 | 158.8 | 171.67 | 40.7 → 41.6 |
+| 新版 3 | 1499 | 26.687 | 37.90 / 39.17 | 0.70 | 160.6 | 170.98 | 41.6 → 41.6 |
+
+**读数方法**　每次 HTTP 返回后休眠 12 ms，按 `frame_id` 去重。预热前 100 帧，有效 FPS 取
+`1500 / (收到第1600帧stats的monotonic秒数 - 收到第100帧stats的monotonic秒数)`，含节流，有端点轮询误差。
+三轮中位数原版 **26.71 FPS**，新版 **26.84 FPS**。不据此宣称提速。延迟取第 101～1600 帧实际采到的
+`total_ms`，p50 用中位数，p95 用升序第 ceil(0.95×样本数) 个值。原版第二轮漏采 #426，新版第二、三轮分别漏采
+#1170、#1304，未插值。该计时从读帧到 JPEG 编码完成，**不含 JSON、发布锁、HTTP 和节流**。
+三轮 p95 中位数为 **40.75 / 39.17 ms**。CPU 取进程 utime+stime 增量除以实时间，单核为 100%。
+RSS 是采样最大值，温度取 thermal_zone0。各轮均见 loop_index 到 5。
+
+**兼容性与分流**　含预热，逐轮同帧号交集 1600、1598、1599，对齐的 4797 对 JSON 键集合、帧号、圈号、
+源帧率、分辨率、视频路径、检测数、3D 数、累计去重数和 dets 完全一致。耗时、uptime 和含 HUD 的 JPEG 字节数不要求相同。
+另用临时插桩副本导出距离排序前的全部显示框，记录帧号、圈号、类别、分数、xyxy，浮点用 hexfloat。
+原版、新版默认、新版 H=0.25 且 L=0.10 各 267 帧、1977 框，三份文件 `cmp` 一致，
+SHA-256 均为 `fba6da784de04a68fb33b592c2ba730b7cccb9f0c871e5475f1c324ed9b3d206`。
+
+- 单独开 L=0.10，另收集 **1381** 个同类 NMS 后的全类别低分框，尚未跨类去重或裁剪。显式把 H 调到 0.10 则显示 **2935** 框，H=0.90 显示 **0** 框。两种开关用途不同。
+- 独立贪心跟踪器离线回放同一圈 **1794** 个 car 框，**1749** 次返回已确认 ID，出现同帧重复 ID 的帧数为 **0**。计数包含同车跨帧重复出现，未标注 GT，不能推断独立车辆数、换号率或遮挡恢复率。
+- 独立跑 `verify_bev_dashboard.py`，两版均 **6/6**。10 秒拉流窗口原版 261 帧（26.06 FPS），新版 251 帧（25.07 FPS），无非法 JPEG。此前另一次验收与编译任务时段有重合，记录为 27.35 / 22.94 FPS，未混入上表。单窗口结果有波动，不能代替三轮性能测量。
+
+### 2.23 8090 高分 IoU 跟踪与 BEV 联动（2026-12-12，本地分支）
+
+**实测范围**　沿用 §2.22 的板、视频、模型、Release 构建和隔离网络。每种配置仅跑一轮，依次启动新进程，从头读取 MP4。单客户端轮询 /api/stats，无拉流。第 100 至 600 帧的发布帧数差除以单调时钟差，延迟统计第 101～600 帧（各采全 500 帧）。未开启插桩。与 §2.22 三轮数据分列。
+
+| 配置 | 有效 FPS | total p50 / p95 (ms) | 关联 p50 / p95 (ms) | 绘制 p50 (ms) | JPEG p50 (ms) |
+|---|---:|---:|---:|---:|---:|
+| 1280×720 q80 off | 26.95 | 37.71 / 38.29 | — | 1.50 | 7.47 |
+| 1280×720 q80 greedy | 25.00 | 39.31 / 42.26 | 0.013 / 0.014 | 2.34 | 7.54 |
+| 1920×1080 q92 greedy | 21.56 | 46.42 / 47.10 | 0.012 / 0.014 | 3.24 | 17.32 |
+
+- 同分辨率下开启 greedy 保留约 92.8% 的吞吐。track_ms 包含 car 选择、IoU 关联和绑定，draw_ms 包含画布复制、框、标签、尾迹、雷达和 HUD。total_ms 截止 JPEG 编码完成，未含发布与节流。1080P 同时提高了 JPEG 质量，无法单独归因于分辨率。此次没有长稳或 GT 测试。
+- 两种 720P 模式另跑 `scripts/verify_bev_dashboard.py` 各 6/6 通过，10 秒拉流窗口分别 26.15 和 26.19 FPS。前 600 帧对齐 §2.22 原版首轮，off 的 JSON 键集合不变，三者的检测条目（忽略新增跟踪字段）、数量、去重数和帧号一致。
+- 临时插桩另存每帧发布的 stats 和 JPEG，720P 连跑 535 帧、1080P 跑 267 帧。两种分辨率各自检查，已发布的确认 ID 无同帧重复、无同一段内 ID 变色、无同帧已确认车撞色。720P 第 1、268、535 帧已确认数均为 0，两圈对应帧 dets 一致。只验证了本片，超过 12 个色位时会复用颜色。无同帧重复 ID 不代表没有跨帧换号。
+- 参考图与视频上半部未覆盖 HUD 和雷达的区域做灰度绝对差匹配，最接近的是第 121 帧（从 1 起）。1080P 同帧 6 个已确认 car 加 1 辆 bus。#2 在第 2～149 帧共 148 帧连续输出，#3 和 #4 在第 2～267 帧持续输出。视频和 BEV 从同一个 DrawItem 取 ID、颜色及估算距离。不同分辨率会改变前处理采样，不跨运行比较 ID。1080P off 与 greedy 前 121 帧检测条目一致。
+- 1080P 演示从板端输出的全部 267 张 JPEG 在 PC 侧转码为 H.264 MP4，按原片 30 FPS 排列，8.90 秒。未补帧，播放帧率与实时吞吐分开。证据位于仓库上级 `_workbench/test_results/evmot2.scV5gDMH/`，包括 compare.html、EdgeVision-MOT-1080p.mp4、audit.py、trace.py、sample.py 和各轮原始日志。
+
+**复现**　板端独立副本，已具备 data、third_party/mpp 和工程内 RKNN 库。命令不替换服务。
+
+```bash
+cmake -S edgevision -B build -DCMAKE_BUILD_TYPE=Release -DCROSS_COMPILE_RK3588=ON -DBUILD_TRACKING_TESTS=ON
+cmake --build build --target edgevision_dashboard tracking_test threshold_test -j4
+(cd build && ctest --output-on-failure)
+unshare -n bash
+ip link set lo up
+# 在隔离网络空间内启动；需采样时在同一空间内另起客户端
+./build/edgevision_dashboard --port 18090 --tracker greedy --width 1920 --height 1080 --quality 92 --max-frames 267
+exit
+```
+
+**功能边界**　仅 car，连续两帧确认，失配超过 500 ms 删除。使用源时间，帧率元数据无效时可传 `--source-fps`，摄像头用单调时间。未实现 Kalman、匈牙利分配、低分续轨或生产逐帧日志。未做摄像头和整机服务回归。
+
+### 2.24 8090 greedy 画面防抖（2026-12-12）
+
+**复现**　沿用 §2.23 的视频、模型、隔离构建命令与 `--tracker greedy --width 1920 --height 1080 --quality 92 --max-frames 267`。在两版各自的临时副本中，给 `draw_labels` 加记录，分别保存视频和雷达上实际绘制的标签矩形。用同一 ID 在相邻两帧标签左上角的欧氏距离统计位移，跳动计数门槛取 25 像素（约一行标签高）。跨断帧不比较，p95 取升序第 ceil(0.95×N) 项。
+
+| 1080P 区域 | 对齐的相邻帧 ID 对 | 单帧位移 ≥25 px（原 → 新） | 位移 p95 px（原 → 新） |
+|---|---:|---:|---:|
+| 主画面 | 1612 | 110 → 4 | 33.02 → 6 |
+| BEV 雷达 | 1600 | 205 → 8 | 263.76 → 3 |
+
+实测 267 帧中，原始检测数量有 128 次相邻帧变化。两版 API 的 dets、active_tracks、对象数、段号和帧号一致，主画面两版均有 1687 个已确认 ID 标签，雷达均有 1675 个，各帧已显示 ID 的集合一致。新版 720P 连跑 535 帧，两个回绕点均清状态，两圈相应帧标签坐标一致。这是标签稳定性指标，车辆本身移动也产生位移，不能衡量全部闪烁或换号。漏检时不补框，画面仍可能出现短时空缺。
+
+**改动与代价**　仅在跟踪绘制层按源时间平滑车框、重新投影、保留标签排版、降低读数刷新频率（通常每 150 ms，明显距离变化提早刷新）。快速移动加强跟随。显示值有平滑和采样延迟，HTTP 仍返回本帧原始观测。未确认车辆及未跟踪类别保留细 2D 框、类别和有效雷达点，不抢大标签。未改检测门槛或关联算法。默认 off 不进入该绘制路径。
+
+**独立测速**　正式构建不含插桩，1080P q92 greedy 单轮，第 100 到 600 帧，按 §2.23 方式测得 21.85 FPS，total_ms p95 48.28 ms，draw_ms p95 3.47 ms。CTest 2/2、看板验收 6/6。原始日志、测量脚本和视频在仓库上级 `_workbench/test_results/evstable.ll0EhEdb/`。左右视频左侧为 §2.23，右侧为本次实测，均按素材源帧率 30 FPS 播放。
+
+### 2.25 8090 C++ 三阶段流水线（2026-12-13，本地未部署）
+
+**问题与做法**　§2.24 的 1080P 看板跑不满 30 FPS。把读帧和预处理放到输入线程，把 JPEG 和发布放到输出线程。主线程按顺序用一个 RKNN context 推理、跟踪、绘制。异步让不同帧的工作重叠。串行与异步用相同的处理函数，都省去绘制前的一次整图 clone。默认仍为 `--pipeline serial --tracker off`，以下对照都开启 greedy。
+
+**条件**　沿用 §2.22 的 RK3588、依赖、模型和高速公路视频，PC/板端视频 SHA-256 一致。1080P 源和输出、30 FPS 源节流、267 帧循环、640×640 推理、JPEG q92、默认阈值。仅测试进程限制在 CPU 4–7，大核 performance。A/B 无 HTTP 客户端，每次启动新进程，顺序为串异、异串、串异。两种模式都记录逐帧日志。每次预热 100 帧，统计 101～600 帧，500 个间隔含两次视频回绕。有效 FPS = 500000 / (第 600 帧 published_ms − 第 100 帧 published_ms)。P95 取升序第 475 项。表末行取各列三轮中位数。
+
+| 模式 / 轮 | 有效 FPS | 读至发布 P50 / P95 ms | 发布间隔 P95 ms | JPEG P50 ms | 采样峰值 RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| 串行 1 | 22.880 | 43.54 / 44.15 | 44.15 | 17.37 | 167.62 |
+| 串行 2 | 22.913 | 43.48 / 44.04 | 44.05 | 17.29 | 168.12 |
+| 串行 3 | 22.866 | 43.50 / 44.35 | 44.38 | 17.35 | 167.48 |
+| 异步 1 | 30.001 | 44.40 / 46.91 | 34.24 | 17.34 | 178.89 |
+| 异步 2 | 30.003 | 43.93 / 46.98 | 33.68 | 17.41 | 179.70 |
+| 异步 3 | 29.998 | 44.69 / 46.97 | 34.20 | 17.41 | 180.40 |
+| **串行中位** | **22.880** | **43.50 / 44.15** | **44.15** | **17.35** | **167.62** |
+| **异步中位** | **30.001** | **44.40 / 46.97** | **34.20** | **17.41** | **179.70** |
+
+- 同配置吞吐提高 **31.1%**，P95 延迟增加 **2.83 ms**，峰值 RSS 中位增加约 12.1 MiB（每 250 ms 采样）。异步 RKNN 调用 P50 三轮中位 16.16 ms，串行也是 16.16 ms。每次编码仍需约 17 ms。30 FPS 是视频节流上限，未由此推断最大算力。个别回绕和调度抖动仍在，异步三轮有效样本最大延迟为 99.12 ms。
+- **调度对照**　先单独跑异步各 400 帧，预热 100 帧。默认调度 / CPU 4–7 各约 30 FPS，延迟 P95 分别 78.53 / 46.93 ms，预处理后等待 P95 分别 17.785 / 0.021 ms。只测一轮。绑核是测试条件，程序不会改变系统调度。与 §2.24 的未绑核单轮不可直接计算收益。
+- **一致性**　6 × 600 帧的帧号、段号、源序号、目标计数、累计去重数、已确认数和 API dets（含 ID、颜色、BEV 坐标）六份摘要相同。每轮前 267 帧逐项对照 §2.24 记录，差异为 0。dets 最多 12 个有投影的目标，不能替代完整跟踪精度评测。三项 CTest 均通过。另用原验收脚本在 720P q80、未绑核、greedy 模式下测试，串行和异步各 6/6。
+- **指标边界**　`latency_ms` 从开始读帧到更新发布槽并释放互斥锁，包括排队，不含入口节流、HTTP 传输、浏览器解码显示。旧 `stats.total_ms` 截至 JPEG 编完。异步 `pipeline_fps` 为近 30 个间隔的估计，串行仍为 1000/total_ms。正式吞吐用单调时钟的 `published_ms` 差值。除已包含在 `npu_ms` 的 DFL 解码以及包含在 `preprocess_ms` 的 letterbox ROI 拷贝外，分项按处理阶段计时。不要重复加总。
+
+**长稳与真实收流**　异步、CPU 4–7，独立网络中 1 个板内客户端读 MJPEG 1800 秒。按帧核验边界、JPEG 起止标记、帧号严格递增、Content-Length 及同帧日志的 jpeg_bytes。客户端收到第 1～54002 帧，区间内跳帧 0。断开后发 SIGINT，流水线排空，总计发布并记录 54004 帧，回绕 202 次。按源序号对照 §2.24 的 267 帧，API dets、目标数和已确认数无差异，回绕的首帧均清空跟踪。板内单客户端的结果不能保证慢客户端或局域网不丢帧，HTTP 仍读最新一帧。
+
+- 排除前 100 帧后 30.000 FPS，读至发布 P50 / P95 为 44.47 / 47.04 ms，发布间隔 P95 为 34.17 ms。超过 60 ms 的 319 帧中，308 帧在回绕后的前四帧内。最大值 107.99 ms 出现在第 29905 帧，源序号 0，读帧占 64.38 ms。回绕卡顿仍需处理。
+- 每 5 秒读取进程 stat 和 thermal_zone0。平均 CPU 占用约 1.37 核，采样温度峰值 49°C。采样 RSS 峰值 182.69 MiB，第 5～10 分钟与最后 5 分钟 RSS 中位数 175.576 / 175.570 MiB，变化 −0.006 MiB，满足增长不超过 20 MiB 的目标。单次半小时观测无法排除更长时间的内存问题。
+- 独立拉流再取串行、异步各 270 帧，按帧号对齐 §2.24 的 MJPEG。OpenCV 解码后排除含实时 HUD 的顶部 64 行，对剩余像素计算 SHA-256。两种模式各 270 帧全部匹配，含回绕后 3 帧。没有验证摄像头运动场景的换号率或主观闪烁改善。
+- 默认参数单帧为 serial、跟踪关闭。禁用跟踪的异步单帧也正常。两种模式均拒绝覆盖同名指标文件。非法或缺失的 pipeline、空日志名均被拒绝。串行 SIGINT、异步 SIGTERM 在客户端收到 270 帧时触发，均发布 271 帧后正常退出。Release 队列单测连跑 30 次通过，Debug ASan/UBSan 三项单测通过，Agent/云台纯函数 134 + 23 + 50 + 25 条通过。未运行会控制设备和服务的整机回归。
+- 30 分钟实测执行的是本机证据目录内 `soak.py long 1800`，读默认模型、视频，资源统计由 `audit.py` 离线完成。仓库版将路径显式传入、时长改为命名参数并整合资源汇总，另行实跑 30 秒验证。
+
+**复现**　使用独立板端工程副本，备好 §2.22 的 data、第三方依赖，确认板端空闲。下列命令在 RK3588 本机工程根目录执行。隔离网络需要相应权限，每次指定全新的结果目录。
+
+```bash
+cmake -S edgevision -B build -DCMAKE_BUILD_TYPE=Release -DCROSS_COMPILE_RK3588=ON -DBUILD_TRACKING_TESTS=ON
+cmake --build build --target edgevision_dashboard tracking_test threshold_test pipeline_test -j4
+(cd build && ctest --output-on-failure)
+unshare -n bash -c 'ip link set lo up && taskset -c 4-7 python3 scripts/bench_dashboard_pipeline.py ab'
+unshare -n bash -c 'ip link set lo up && python3 scripts/soak_dashboard_pipeline.py long --seconds 1800'
+```
+
+本机证据在仓库忽略目录 `_test_results/pipeline_20261213/`。含改前备份、板端构建包、启动脚本、CTest、HTTP 验收、逐帧 JSONL 与资源记录。未部署服务，未测试摄像头、外网客户端或与语音同时争用资源的情形。
+
+### 2.26 8090 车辆卡尔曼预测和两阶段关联（2026-12-13，本地未部署）
+
+[实现范围、完整命令和审查报告](tech_notes/CPP_MOT_PHASE2.md)。使用 §2.22 的模型与高速视频，§2.25 的板卡、原生 Release 构建、异步管线、CPU 4–7、1080P q92 和隔离网络。保留原检测阈值 H=0.25 和同类 NMS=0.45。byte 的低分区间为 [0.10, 0.25)，高低关联 IoU 门槛分别 0.30、0.20，失配保留上限 500 ms。未增加神经网络。
+
+**连续性对照**　同一段 highway_traffic.mp4 取首圈 267 帧。三组均记录相同的 1739 个高分、761 个低分 car 候选（每帧合计 P95 为 12），逐帧核对时间、索引、分数和画布坐标。high 指 byte 加 `--byte-high-only`。同号空档指一个视频段内某个已确认 ID 再次出现时，中间连续缺失的帧。不同 ID 同时缺失分别计数。换号和彻底消失可能不计入，因此结果不能作为换号率或人眼闪烁率。
+
+| 跟踪方式 | 确认过的 ID 数 | 高分关联次数 | 低分续轨次数 | 同号空档段数 | 合计缺帧 | 仅缺 1 帧的段数 |
+|---|---:|---:|---:|---:|---:|---:|
+| greedy | 25 | 1687 | 0 | 50 | 129 | 26 |
+| high | 27 | 1685 | 0 | 48 | 118 | 26 |
+| byte | 23 | 1694 | 171 | 6 | 36 | 2 |
+
+- 低分续轨共 66 段，其中 51 段在下一帧直接回到同号高分观测，覆盖 142 个低分帧。其余 15 段随即失配或片段结束。#6 在第 10～14 帧依靠低分续轨，第 15 帧回到高分。#30 第 157～172 帧连续 16 次低分续轨，第 173 帧回到高分。#29 第 193～206 帧仍有 14 帧空档。无实测观测时不补框。
+- 每种模式另核对总计 535 帧（两圈加下一圈首帧）。三种跟踪模式的候选和关联在各自两圈内重复一致。off、greedy、high、byte 的高分检测条目、数量、去重计数与 §2.25 对齐，greedy 原有 ID 和颜色未变。同帧无重复 ID，回绕后首帧确认数为 0，所有低分 ID 与独立跟踪日志对应。
+- 补测仓库的 car-detection.mp4（377 帧）和 person-bicycle-car-detection.mp4（647 帧）。三种跟踪模式在前者均有 2 段空档、缺 3 帧，后者均有 3 段空档、缺 5 帧。byte 分别低分续轨 4 次和 3 次，没有直接连到随后的同号高分观测。两个片段 car 候选数 P95 均为 1。缺少独立人工标注，不能据此判定低分匹配的正确率，未验证真实遮挡换号目标。
+
+**性能**　关闭 track-log，打开 metrics-log。无 HTTP 客户端。三轮顺序 off/greedy/byte、greedy/byte/off、byte/off/greedy。每次启动新进程跑 1600 帧，丢弃前 100 帧，按 §2.25 公式用后 1500 个发布间隔计算有效 FPS。延迟为读帧开始至发布，P95 为升序第 1425 项。track_ms 包括选择 car、关联和 ID 绑定，draw_ms 包含框、标签、BEV 及 HUD。CPU 在进程存活期按用户态加内核态时间差除以墙钟差，RSS 每 250 ms 采样，温度每 5 秒采样。三轮各列分别取中位数。
+
+| 模式 | 三轮 FPS | 三轮延迟 P95 ms | 延迟 P50 / P95 中位 ms | 关联 / 绘制 P95 中位 ms | 占用核数中位 | RSS 峰值中位 MiB |
+|---|---|---|---:|---:|---:|---:|
+| off | 29.992 / 30.001 / 29.999 | 45.796 / 45.876 / 45.809 | 43.378 / 45.809 | — / 1.99 | 1.331 | 181.49 |
+| greedy | 30.000 / 29.997 / 30.000 | 46.919 / 46.984 / 45.929 | 44.110 / 46.919 | 0.015 / 2.98 | 1.357 | 180.89 |
+| byte | 29.998 / 30.000 / 29.998 | 47.236 / 47.140 / 47.286 | 44.836 / 47.236 | 0.023 / 3.10 | 1.368 | 183.68 |
+
+byte 相对 off 的有效吞吐保留约 100%，延迟 P95 增加约 3.1%，相对 greedy 增加约 0.32 ms。源视频节流上限为 30 FPS。三轮共 14400 帧，指标行数和帧号齐全。三种模式再分别关闭两类日志跑 HTTP 验收，均 6/6 通过。实际测试进程未部署到 8090 服务。
+
+**其他验证**　Release 与独立 Debug ASan/UBSan 均 3/3 通过。tracking_test 的动态依赖无 OpenCV 或 RKNN。测试包括低分边界、低分孤框、失配后禁用低分复活、运动中漏帧找回、全局匹配与矩形门控。非法模式、零高阈值的 byte、无跟踪时请求轨迹日志、错误模式消融、阈值相等和空路径均被拒绝。显式 H=0.15 时 L 自动取 0.075，已有同名日志未覆盖。PC 上 `python -B -m unittest discover -s tests -p test_eval_tracks.py -v` 通过 4 项，使用测试夹具核验统计逻辑。
+
+**byte 半小时收流**　CPU 4–7、1080P q92 异步，独立网络内单个本地 MJPEG 客户端。客户端读取帧号 1～54001，跳帧 0，JPEG 长度与对应日志均吻合。结束收流后 SIGINT 排空，总计发布 54003 帧。逐帧核对 202 次回绕，按源序号与首圈车数、dets（含 ID 和颜色）、低分记录、确认数一致。排除前 100 帧，30.000 FPS，读至发布 P50 / P95 为 44.48 / 47.23 ms，关联 P95 0.024 ms。每 5 秒采样，进程平均约 1.38 核，最高温度 49°C，RSS 峰值 182.88 MiB，第 5～10 分钟和最后 5 分钟中位数 175.14 / 175.76 MiB，变化 +0.62 MiB。超过 60 ms 的 322 帧中，300 帧位于回绕后的前四帧。最大值 131.61 ms 在第 31897 帧，源序号 123，预处理 66.22 ms，RKNN 调用 39.59 ms，原因未定。未测局域网慢客户端、摄像头和其他服务并发。
+
+本机证据位于仓库忽略目录 `_test_results/byte_20261213/`。final/ 为 535 帧对照，perf/ 为三轮实测，qa/ 包含 HTTP 与 270 帧原始 MJPEG，clips/ 为补充视频关联日志，long/ 为半小时日志。verify.py 复核逐帧数据，video.py 生成演示。未将板端临时文件、视频、标注夹具或私密信息作为实测数据提交。
+
+### 2.27 8090 H.264 硬解与 RGA 预处理（2026-12-14，本地未部署）
+
+[实现、构建与复现](tech_notes/CPP_MEDIA_PHASE3.md)。沿用 §2.22 的板端模型和 highway_traffic.mp4，§2.26 的 async、byte、CPU 4–7、1080P q92 及原始 30 FPS 节流。单路、无 HTTP 客户端，逐帧写 metrics-log，关闭 track-log。板端 Debian 11，GCC 10.2.1，OpenCV 4.5.1，libavformat 58.45.100，libavcodec 58.91.100，libswscale 5.7.100，工程自带 librockchip_mpp.so.1，librga 的 pkg-config 报 2.1.0，运行时打印 API 1.8.1_[3]，内核驱动 v1.2.20。只用板上已有依赖。
+
+**分组**　每种配置新进程跑 600 帧，预热 100 帧后按 §2.25 口径统计 500 个间隔。第一轮顺序为 OpenCV/CPU、MPP/CPU、MPP/center、OpenCV/center、OpenCV/RGA、MPP/RGA。后两轮各循环左移两位。共 18 次、10800 帧。下表取各列三轮中位数，三次 P95 另列。CPU 为看板进程用户态与内核态 CPU 时间之和除以采样墙钟间隔（1 核为 100%），含启动预热，进程 stat 每 250 ms 读取一次，RSS 为各轮采样峰值。外部 DMA、VPU 等设备资源不一定计入 RSS，未测整板功耗。
+
+| 解码 / 预处理 | FPS | 三轮读帧至发布 P95 ms | P50 / P95 中位 ms | 采集 / 预处理 P50 ms | CPU 核 | RSS MiB |
+|---|---:|---|---:|---:|---:|---:|
+| OpenCV / CPU | 30.00 | 47.410 / 48.187 / 47.429 | 45.927 / 47.429 | 5.320 / 3.213 | 1.366 | 180.76 |
+| MPP / CPU | 30.00 | 46.572 / 48.822 / 48.746 | 46.456 / 48.746 | 4.940 / 4.862 | 0.962 | 112.29 |
+| MPP / center | 30.00 | 44.616 / 44.458 / 44.525 | 42.138 / 44.525 | 4.900 / 0.568 | 0.836 | 114.16 |
+| OpenCV / center | 30.00 | 44.630 / 44.932 / 45.016 | 42.614 / 44.932 | 5.310 / 0.575 | 1.249 | 181.84 |
+| OpenCV / RGA | 30.00 | 47.425 / 47.540 / 47.437 | 45.627 / 47.437 | 5.290 / 3.683 | 1.272 | 181.24 |
+| MPP / RGA | 30.00 | 43.822 / 44.135 / 44.173 | 41.510 / 44.135 | 2.840 / 2.024 | 0.718 | 113.58 |
+
+- **收益拆分**　单用 MPP，CPU 从 1.366 核降到 0.962 核，P95 反而增加约 1.32 ms。MPP 与 CPU 中心采样结合后，CPU 相对 OpenCV/CPU 降低 38.8%，P95 降低 6.1%。三轮有效窗口各含两次回绕，汇总 6 次回绕首帧 capture_ms 中位数从 52.22 降到 9.64 ms。原路径的 1500 个有效帧有 15 帧延迟超过 60 ms，新组合为 0 帧。这里的回绕样本量很小。30 FPS 是素材上限。
+- **像素对照**　独立板端用同片 267 帧加回绕后 3 帧逐像素比较。MPP/CPU 的 BGR 画布、MPP/CPU 和 MPP/center 的有效 RGB 区域与原路径差异均为 0，灰边为 114。另用 car-detection.mp4（768×432、377+3 帧）对照，MPP/CPU 画布及有效 RGB 同样一致，非整数缩小跳过 center。高速片上 MPP/RGA 画布各通道绝对差均值为 1.109，OpenCV/RGA、MPP/RGA 有效 RGB 区域分别为 5.157、5.489（0～255）。两种 RGA 的 270 帧均有差异。
+- **跟踪对照**　独立取 535 帧（两圈和下一圈首帧），四种非 center 配置记录车框，最终六组合再用三轮发布日志复核。OpenCV 和 MPP 各自搭配 CPU 或 center 的 API 检测、ID、色位、低分续轨、BEV 数据和计数摘要一致，逐项对齐 §2.26 首圈。另从客户端取 MPP/center 实际输出 270 张 JPEG，逐帧解码，去掉含实时耗时的顶部 64 行，其余像素与 §2.26 原版全部一致。
+- **RGA 风险**　高速片首圈原版 1739 个高分 car 框。以 IoU ≥ 0.5 做同帧一对一匹配，OpenCV/RGA 共 1806 个框，其中 1642 个与原版匹配，MPP/RGA 共 1801 个框，其中 1640 个匹配。按 §2.26 同号空档统计，原版及 MPP/CPU 为 6 段、缺 36 帧，OpenCV/RGA 为 15 段、缺 42 帧，MPP/RGA 为 17 段、缺 53 帧。原检测只作一致性参考，没有人工 GT，无法据此计算精度或真实换号率。全 RGA 路径 P95 仅比 MPP/center 少 0.39 ms，暂保留为实验。
+- **回归**　默认构建、只开 MPP、只开 RGA、两项全开均编译链接成功。Release CTest 三项通过，真实媒体验证单独运行。默认参数仍为 serial、off，原构建与全扩展构建的默认首帧键集合和 dets 相同。10 组非法配置或不受支持的输入被拒绝，包括 MPEG-4 Part 2 输入、缺失文件、缺失编译能力、不合法缩放。OpenCV/CPU、MPP/CPU、MPP/center、MPP/RGA 各自使用无日志进程跑 HTTP 验收，均 6/6。SIGTERM 在收到 270 帧后触发，发布 271 帧后正常退出。
+
+**MPP + center 半小时收流**　首次尝试在约 600 秒结束，留下 18003 条逐帧记录但没有完整汇总，未计入以下数据。重测从新进程开始，日志独立落盘。使用 CPU 4–7、1080P q92、async、byte。网络命名空间内单个客户端连续拉流 1800 秒，收到 1～54002 帧，跳帧 0。客户端结束后发 SIGINT 并排空，总计发布 54003 帧。每帧 ID、段号、源序号、目标数、dets、低分与已确认轨迹和颜色逐项复核，202 次回绕，内容摘要与 §2.26 同帧数长稳记录一致。与客户端同帧的 JPEG 长度均吻合。
+
+排除前 100 帧，吞吐 30.000 FPS，读至发布 P50 / P95 为 42.26 / 44.54 ms，发布间隔 P95 为 35.44 ms，回绕首帧 capture_ms 中位数 9.64 ms。超过 60 ms 共 2 帧，最大值 73.58 ms 在第 46723 帧，源序号 264，采集占 35.79 ms。平均进程 CPU 0.846 核，每 5 秒采样的最高板温 43.46°C，RSS 峰值 115.44 MiB。第 5～10 分钟和最后 5 分钟 RSS 中位数分别为 110.65 和 115.44 MiB，增加 4.79 MiB，低于 20 MiB 门槛。约第 1605 秒出现上升后维持至结束，未验证长时间内存趋势。未测外部网络或其他服务争用。
+
+本机证据在忽略目录 `_test_results/hw_20261214/`，包含原始日志、构建与验证脚本、视频及哈希校验归档。以 `continuous/` 为完整半小时结果，`long/` 是中断记录。检查命令和各模式限制见 [审查报告](tech_notes/CPP_MEDIA_PHASE3.md)。
+
+### 2.28 8090 RKNN 内存、INT8 后处理与多核（2026-12-14，本地未部署）
+
+[实现与复现命令](tech_notes/CPP_NPU_PHASE4.md)。板卡与输入沿用 §2.27，RKNN Runtime 2.3.0、驱动 0.9.2。工程库与板载库的 SHA-256 相同。探针读到输入 NHWC 1×640×640×3、INT8、zp −128、scale 0.003921568859。框为 1×64×8400、zp −50、scale 0.1181124374，分类为 1×80×8400、zp −128、scale 0.003415440209。两输出都是仿射 INT8，逻辑和原生布局一致，无额外行填充。单帧两输出的应用数据量由浮点 4,838,400 字节降至 INT8 1,209,600 字节。这个计算不代表进程 RSS 或实际总线流量。
+
+**看板实测**　单路 1080P q92、MPP、center、async、byte、CPU 4–7，源限速 30 FPS，无 HTTP 客户端，开 metrics-log，关 track-log。首轮按下表顺序，每轮左移两位。每配置三次新进程，各 600 帧，舍弃前 100 帧后按 §2.27 统计，其余列取三轮中位数。所有组吞吐四舍五入到两位均为 30.00 FPS。CPU 为进程占用核数，RSS 为 250 ms 采样峰值，设备分配内存可能未计入。
+
+| I/O 与核心 | 三轮读帧到发布 P95 ms | 发布延迟 P50 / P95 ms | rknn_run P50 ms | 解码 P50 ms | 引擎整体 P50 ms | CPU 核 | RSS MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| float auto | 44.525 / 44.559 / 44.524 | 42.169 / 44.525 | 14.811 | 0.71 | 16.19 | 0.837 | 114.04 |
+| prealloc auto | 44.371 / 44.449 / 44.524 | 42.214 / 44.449 | 14.798 | 0.71 | 16.18 | 0.838 | 118.80 |
+| int8 auto | 43.531 / 43.750 / 43.601 | 41.269 / 43.601 | 14.809 | 0.17 | 15.26 | 0.808 | 115.02 |
+| dma auto | 43.362 / 43.406 / 43.197 | 40.992 / 43.362 | 14.803 | 0.17 | 15.02 | 0.801 | 112.86 |
+| int8 all | 43.245 / 43.200 / 43.106 | 40.834 / 43.200 | 14.400 | 0.17 | 14.85 | 0.815 | 115.33 |
+
+- 相对同轮组 float，dma 的引擎 P50 减 1.17 ms（7.2%），读至发布 P95 减 1.163 ms（2.6%），进程平均 CPU 少约 4.3%。单做浮点预分配，CPU 基本持平，峰值 RSS 中位数增约 4.76 MiB。int8 all 在这五组中 P95 最低，未测与其它 NPU 服务共享时的影响。
+- 首版标量分类扫描的 int8 auto 解码 P50 为 1.01 ms，改用连续内存上的 NEON 最大值后降至 0.17 ms。dma 还把符号转换合并进中心采样，预处理 P50 由 0.702 降至 0.577 ms。首版与优化版各跑 9,000 帧，两个版本的逐帧检测、低分跟踪、ID、目标数及跨类去重数量都和 §2.27 的 MPP/center 记录一致。每次 600 帧摘要均为 `583d6dda493bcec644a32a0ed141128300d8b3fee93dbed086478893b9ff8bea`。无人工真值，不能据此推断检测精度变化。
+- 优化版分组测量用本机存档 v2.tgz。最终候选把输入池初始化移到 HTTP 线程启动前，修正 RGA 缓冲区复用，独立命名离线测试程序并处理线程创建失败，增加收流脚本的 DMA 采样。未改 MPP/center 单帧推理逻辑。分组数据与最终候选的独立验收分开记录。
+
+**最终候选 · 离线吞吐**　OpenCV 读完同一片 267 帧，中心采样得到 RGB 并缓存。各上下文预热 10 次，每轮共处理 267 帧，顺序按表循环左移一位，共三轮。统一起跑至线程结束，含输入、运行、取出、DFL、NMS、结果保存和线程等待。单帧耗时只计 run_inference。这里使用 int8 和 inputs_set，无视频节流、读帧、跟踪、绘制、JPEG 或 HTTP。三上下文各处理 89 帧。
+
+| 配置 | 三轮总吞吐 FPS | 中位 FPS | 单帧 P50 / P95 中位 ms |
+|---|---|---:|---:|
+| 单上下文 core 0 | 66.372 / 66.554 / 66.538 | 66.538 | 15.022 / 15.063 |
+| 单上下文 all | 68.076 / 68.290 / 68.136 | 68.136 | 14.541 / 14.642 |
+| 三上下文分别绑 0、1、2 | 181.999 / 179.522 / 182.859 | 181.999 | 16.259 / 16.736 |
+
+三上下文总吞吐为单核的 2.74 倍，单帧 P50 增加约 1.24 ms。单路跟踪未采用并发推理。先行 v2 构建三上下文中位为 184.947 FPS，两次构建的结果分开记录。浮点参考每圈高分 2,012 框、低分 1,451 框，预分配浮点、DMA 和九轮 INT8 的所有类别、分数、四个坐标以及框顺序均逐帧精确相等。
+
+**最终候选 · 收流**　DMA auto，独立网络命名空间内经 18090 回环连接，120 秒，收到帧 1–3,602 无跳号，排空后共发布 3,603 帧，回绕 13 次。所有发布帧按全局帧号与 §2.27 的长稳记录对齐，检测、ID、低分续轨及跨类去重累计值一致。后者不会随视频回绕清零。排除前 100 帧，30.000 FPS，读至发布 P50 / P95 / 最大值为 41.113 / 43.448 / 46.682 ms，进程 CPU 0.812 核，每 5 秒采样峰值 RSS 107.74 MiB、最高温 43.46°C。可见 DMA-BUF 按 inode 去重，各次采样均为 25 个、51.49 MiB。RSS 与设备缓冲不能直接相加。未验证长时内存趋势和外部网络。
+
+另取 270 帧看板实录，排除动态 HUD 顶部 64 行后，与 §2.27 原始 MJPEG 解码像素一致。INT8 与 DMA 各通过 6/6 项 HTTP 检查。证据在本机忽略目录 `_test_results/npu_20261214/`，含 measurements.tgz、playback.tar、acceptance.tgz、复核脚本及视频。
+
+### 2.29 高速片左侧黑色轿车遮挡后换号（2026-12-14，本地未部署）
+
+人工核对原片和 §2.28 输出，左侧黑色轿车从灰色 2 号车左边消失，从它右边露出。按车尾特征确认同一目标。旧版第 41–80 帧显示 13 号，第 115–193 帧显示 22 号。最后一次匹配时间 2633 ms，再次确认 3800 ms，相隔 1167 ms。帧号从 1 起算。原来的 500 ms 保留期在第 96 帧已超时，且两次观测框不相交。第四阶段的输出一致性核验保留了这个既有错误。
+
+[跟踪器](../edgevision/tracking/tracker.cpp) 保持普通丢失时限。仅 byte 模式下，至少 5 次观测、丢失时小框被唯一且更靠前的大车框覆盖至少 70% 并接近其侧边，才记录遮挡车 ID。在连续高分匹配同一前车的条件下，旧轨迹从最后观测起最多保留 1500 ms。超过普通时限后退出常规匹配。只有另一侧连续两次高分观测确认的新轨迹，且横向位置、车顶高度、框尺寸相容、双向候选唯一，才允许恢复原 ID 和颜色。运动状态用新观测重建。低分不能复活旧轨迹，未观测时不画框，跨缺帧不连线。配置 `Config::occlusion_ms=0` 可关闭。greedy 与 off 路径不启用该规则。没有额外模型，也未用车牌、指定 ID 或帧号作算法输入。
+
+**板端复现**　分别对修改前后源码使用独立构建目录。编译与运行在 RK3588 板端完成，使用独立网络命名空间，保持服务原状。
+
+```bash
+cmake -S edgevision -B build -DCMAKE_BUILD_TYPE=Release -DCROSS_COMPILE_RK3588=ON -DDASHBOARD_MPP=ON -DBUILD_TRACKING_TESTS=ON
+cmake --build build --target tracking_test threshold_test pipeline_test edgevision_dashboard -j4
+(cd build && ctest --output-on-failure)
+unshare -n bash
+ip link set lo up
+taskset -c 4-7 build/edgevision_dashboard --port 18090 --video data/videos/highway_traffic.mp4 \
+  --pipeline async --tracker byte --width 1920 --height 1080 --quality 92 --decoder mpp --preprocess center \
+  --npu-io dma --max-frames 535 --metrics-log new.jsonl --track-log new.tracks
+exit
+python3 scripts/eval_tracks.py old.tracks new.tracks
+```
+
+- 对照版运行时使用 old 文件名。两版各 535 帧。逐帧比对候选索引、框、分数和匹配阶段完全相同。仅第 115–193 帧、第 382–460 帧共 158 条观测由 22 改为 13，其余车辆编号无变化。两圈都是同一遮挡事件。第 81–114 帧没有为 13 号画预测框。
+- 同号空档数由 12 增至 14，原因是之前分成两个 ID 的车被正确续回，每圈多计一次空档。这个指标单独使用会误判。两版去掉前 100 帧后，跟踪 P50 / P95 分别为 0.0195 / 0.0227 ms 和 0.0210 / 0.0245 ms，仅单轮观察。
+- CTest 3/3 通过。[跟踪单测](../edgevision/tests/tracking_test.cpp) 覆盖续回、色位与断点保留、低分拒绝、同侧返回、超时、前车丢失、跳帧、竞争和关闭。另从修复版 HTTP 连续收取 270 帧，排空后发布 271 帧，轨迹与修复版对照运行一致。慢放视频以 §2.28 的原始 MJPEG 和本次收流同帧并排，截取第 45–164 帧左侧区域，以 10 FPS 播放。
+- 补测 car-detection.mp4（377 帧）和 person-bicycle-car-detection.mp4（647 帧）。使用默认 OpenCV、CPU、float 和 `--no-pace`，保持 async、byte、1080P q92，两版各 1,024 帧的 cars 记录逐帧一致。两段车少，尚不能判断密集交通中外观相近的车辆是否会误合并。
+- 本机证据在 `_test_results/occlusion_20261214/`，包含两版源码归档、compare.sh、compare.py、extraclips.sh、记录和视频。该案例只能证明一个已知遮挡被修复。未评估全片真实换号率，不保证更长遮挡、同侧重现或前车失踪时的恢复。
+
 ### 2.30 网关、设备控制与语音互斥回归（2026-12-27，临时验证）
 
 RK3588 原生编译，使用工作区版本、真实 UVC 和 RKNN 模型。异步看板、MPP 和跟踪 CTest 依赖另行维护的实验代码。下列数据是功能性检查，不能用来推算吞吐或识别率。服务回归通过临时 systemd drop-in 选择测试二进制，窗口结束后移除。未替换板上正式程序和配置。
@@ -2312,22 +2563,23 @@ RK3588 原生编译，使用工作区版本、真实 UVC 和 RKNN 模型。异�
 | 声学自检 | by-path 解析为麦克风卡 3、播放卡 2。本轮 Headphone Jack 为 on，播放窗口相对末秒基线为 −2.2 dB，低于 8 dB 门槛。端到端脚本在前置检查退出，唤醒和播报仍待实测。 |
 | 部署 | 在板上临时目录测试 Agent 编译替换，随后故意令临时头文件编译失败，核对已安装的源文件、两个头文件和可执行文件校验值均未变。9 个 unit 经 `systemd-analyze verify` 无输出且返回 0。 |
 
-复现时从板端仓库根目录运行。需要本机 RKNN SDK、OpenCV 和已准备的模型。以下二进制仅用于测试，勿用 `fault` 替换服务程序。
+当前工作树的复现入口为 [隔离构建脚本](../scripts/build/build_board_tests.sh) 和 [实机硬件回归](../edgevision/README.md#实机硬件回归)。脚本在板上生成 `gateway`、`fault`、`rpc`、`preview`、`gimbal` 和看板测试程序，禁止用故障注入版替换正式程序。默认检查基础看板。复现异步看板数据需使用支持异步流水线的版本，在 check_live.py 的摄像头参数后追加 `--pipeline async`。Agent 回归在空闲板上执行 `python3 regress.py --keep` 和 `python3 explore.py --keep`，需将测试脚本和 systemd 指向同一版程序。测试会真实启停服务。声学测试先确认 TTS 正在运行、麦克风空闲、扬声器可被麦克风听到，再运行 `bash loop_check.sh -v` 和 `bash test_e2e.sh`。本机脱敏证据位于 `_test_results/review_JQmfMeL2/evidence/`。
 
-```bash
-set -e
-cpp=deploy/cpp
-flags=(-O2 -std=c++17 -pthread -I"$cpp/include" -I"$cpp/3rdparty/rknn_api/include")
-libs=(-lrknnrt $(pkg-config --cflags --libs opencv4))
-gw=(lab/vision/edgevision_gateway.cpp "$cpp"/src/{rknn_engine_dfl_free,postprocess_dfl_free}.cpp)
-g++ "${flags[@]}" -DENABLE_RKNN "${gw[@]}" "${libs[@]}" -o gateway
-g++ "${flags[@]}" -DENABLE_RKNN "${gw[@]}" lab/tests/gateway_fault.cpp \
-    -Wl,--wrap=rknn_run,--wrap=rknn_init "${libs[@]}" -o fault
-g++ "${flags[@]}" lab/agent/edgevision_agent_server.cpp -o rpc
-g++ "${flags[@]}" lab/vision/edgevision_preview_real.cpp "$cpp/src/postprocess_dfl_free.cpp" "${libs[@]}" -o preview
-g++ "${flags[@]}" esp32_gimbal/host/w4_edgevision_gimbal_preview.cpp "$cpp/src/postprocess_dfl_free.cpp" "${libs[@]}" -o gimbal
-cmake -S deploy/cpp -B build -DCMAKE_BUILD_TYPE=Release -DCROSS_COMPILE_RK3588=ON
-cmake --build build --target edgevision_dashboard -j4
-```
+#### 2026-12-29 补验 · main 独立构建
 
-继续按 [lab 实机硬件回归](../lab/README.md#实机硬件回归) 的命令运行。默认检查基础看板。复现异步看板数据需使用支持异步流水线的版本，在 check_live.py 的摄像头参数后追加 `--pipeline async`。Agent 回归在空闲板上执行 `python3 regress.py --keep` 和 `python3 explore.py --keep`，需将测试脚本和 systemd 指向同一版程序。测试会真实启停服务。声学测试先确认 TTS 正在运行、麦克风空闲、扬声器可被麦克风听到，再运行 `bash loop_check.sh -v` 和 `bash test_e2e.sh`。本机脱敏证据位于 `_test_results/review_JQmfMeL2/evidence/`。
+板端从 `git archive ab929e6 deploy/cpp lab/agent lab/tests lab/voice lab/services lab/vision lab/build esp32_gimbal/host` 解包编译。核对压缩包 SHA-256 和 Git 提交号，使用板上 SDK、模型和设备。未包含本地未提交的跟踪、异步流水线、MPP 和 RKNN 实验改动。
+
+- 网关、云台、预览、看板、Agent、巡检、8088 和语音网关共 8 个程序均完成原生编译，动态库均可解析。板端原来的 `/root/rkllm_deploy/gimbal_intent.hpp` 较旧，第一次编译 guard 测试误用了这个头。按 `g++ -O2 -std=c++17 -Ilab/agent -Ideploy/cpp/include` 重新构建 6 组测试，合计 384/384 通过。Agent 直接引用同目录的新头。
+- 9000 的两个订阅者各收 150 帧，帧号均为 1–150，慢连接和 10 次探针未打断正常收流。四项故障检查通过，推理错误未发送检测数据。8088 LED 亮灭读数 0/255。8080 快照 73,838 字节，基础版 8090 间隔约 0.5 秒两次帧号为 1、16，预览与云台均能在空闲 HTTP 连接下正常退出。
+- 回归 34/34，探索 15 项探测及 3 项副作用检查通过。巡检在独立挂载目录用临时阈值 20/18 °C 验证，实读 29.61 °C 触发告警，第二实例返回 3，退出恢复心跳。
+- 真实语音网关 `--ask` 的纯文本入口拒绝三次冲突启动和一次相机抢占，随后能继续查询温度。未录音、未播音，尚未验证唤醒与语音问答。测试结束后移除临时服务覆盖配置，9 个服务保持 inactive / disabled，混音器状态文件前后相同。未正式部署。
+- 本地脱敏证据在 `_test_results/evmain.Y7VSC9XB/evidence/`。
+
+#### 2026-12-29 正式部署 · ab929e6
+
+按用户要求跳过语音验收，基于上一次独立构建相同的源码归档重新在 RK3588 原生编译。6 组 C++ 测试合计 384/384 通过。正式看板链接时将 RUNPATH 设为 `/root/edgevision/third_party/mpp/lib`，使用与归档中 SHA-256 一致的系统 `librknnrt.so`。未替换系统共享库。
+
+- 备份目录为板上 `/root/edgevision-backups/20261229-173825-ab929e6/`。先备份 32 个已有文件，再安装 36 个文件，新增 4 个头文件或脚本副本。安装后复核 36 个文件和 32 个备份的 SHA-256。8 个正式程序的动态库全部可解析，无临时目录依赖。
+- 使用正式路径执行 Agent 回归 34/34，探索 15 项及 3 项副作用检查通过。仅重定向测试日志和输入文件，测试期间临时限制语音及 TTS 启动，结束后已移除限制。未录音、未播音，未测唤醒和语音问答。
+- 通过 systemd 分别启动正式预览与摄像头看板。8080 收到 50,331 字节 JPEG，8090 两次采样帧号 8→19，输入为相机 by-path。两项均未重启且正常停止。独立网络命名空间复测正式文件时，网关和云台均能同时向两个订阅者与 8088 供帧，空闲 HTTP 连接下 SIGTERM 正常。巡检临时阈值 20/18 °C，真实温度 35.15 °C，告警灯亮灭值 0/255，重复启动退出 3。未改正式告警阈值。
+- 9 个服务部署前后均为 inactive / disabled。LED 已恢复心跳，混音器一致，摄像头及服务端口已释放。脱敏证据在本机 `_test_results/evdeploy.lwhjS3Fz/evidence/`，板端备份目录下的 `acceptance/` 也有一份。

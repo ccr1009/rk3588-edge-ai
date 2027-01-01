@@ -56,11 +56,11 @@ graph LR
 
 ```text
 rk3588-edge-ai/
-├── convert/                    # 模型转换与量化模块
+├── models/convert/                    # 模型转换与量化模块
 │   ├── export_onnx.py          # YOLOv8n -> ONNX (opset 12, 静态尺寸 640x640)
 │   ├── prepare_calib.py        # PTQ 校准图像抽帧与校验 (50~100 张)
 │   └── rknn_convert.py         # ONNX -> RKNN (INT8 / FP16) 转换器
-├── simulate/                   # x86 仿真与量化评估
+├── models/simulate/                   # x86 仿真与量化评估
 │   ├── simulator_eval.py       # RKNN Simulator 仿真脚本 (输出余弦相似度与误差分析)
 │   └── simulation_report.md    # 仿真精度对比报告
 ├── pipeline/                   # 多线程实时视频分析流水线
@@ -77,7 +77,7 @@ rk3588-edge-ai/
 │   ├── basetrack.py            # 轨迹状态基类 (New, Tracked, Lost, Removed)
 │   ├── byte_tracker.py         # ByteTrack 两阶段关联核心实现
 │   └── test_tracker.py         # 跟踪器平滑、遮挡找回与交错运动单测
-├── deploy/cpp/                 # C++ 高性能跨平台部署骨架
+├── edgevision/                 # C++ 高性能跨平台部署骨架
 │   ├── 3rdparty/               # Rockchip 官方 rknn_api.h 与 librknnrt.so
 │   ├── include/                # 头文件 (rknn_engine.h, postprocess.h)
 │   ├── src/                    # 源码 (main.cpp, postprocess.cpp, rknn_engine.cpp)
@@ -131,14 +131,14 @@ bash scripts/download_assets.sh
 ### 4.3 转换模型为 RKNN INT8
 ```bash
 # 导出 ONNX 并转换 RK3588 INT8 模型
-.venv/bin/python convert/export_onnx.py
-.venv/bin/python convert/rknn_convert.py
+.venv/bin/python models/convert/export_onnx.py
+.venv/bin/python models/convert/rknn_convert.py
 ```
 
 ### 4.4 运行 x86 仿真精度评估
 ```bash
 # 使用 RKNN 仿真器在 x86 上模拟 RK3588 NPU 数值行为
-.venv/bin/python simulate/simulator_eval.py
+.venv/bin/python models/simulate/simulator_eval.py
 ```
 
 ### 4.5 启动多线程实时分析 Demo
@@ -154,7 +154,7 @@ bash scripts/run_demo.sh
 
 ## 5. C++ 部署编译指南
 ```bash
-cd deploy/cpp
+cd edgevision
 
 # 1. 下载 RK3588 官方 C 动态库与头文件
 bash 3rdparty/download_rknn_libs.sh
